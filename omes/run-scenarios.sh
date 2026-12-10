@@ -38,7 +38,7 @@ run_scenario() {
     
     echo "Running: $scenario ($iterations iterations, $max_concurrent concurrent)"
     
-    if go run ./cmd run-scenario-with-worker \
+    if go run ./cmd/omes run-scenario-with-worker \
         --scenario "$scenario" \
         --language "$LANGUAGE" \
         --server-address "$SERVER_ADDRESS" \
@@ -84,7 +84,7 @@ run_scenario "workflow_with_single_noop_activity" 1000 100 || ((FAILED++))
 if [ "$1" = "full" ]; then
     echo ""
     echo "--- Test 3: Sustained Load (30 min) ---"
-    go run ./cmd run-scenario-with-worker \
+    go run ./cmd/omes run-scenario-with-worker \
         --scenario "throughput_stress" \
         --language "$LANGUAGE" \
         --server-address "$SERVER_ADDRESS" \

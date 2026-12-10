@@ -110,7 +110,7 @@ run_scenario() {
     
     local start_time=$(date +%s)
     
-    go run ./cmd run-scenario-with-worker \
+    go run ./cmd/omes run-scenario-with-worker \
         --scenario "$scenario" \
         --language "$LANGUAGE" \
         --server-address "$TEMPORAL_ADDRESS" \
@@ -149,7 +149,7 @@ run_scenario_multi_tq() {
     local start_time=$(date +%s)
     
     log_info "  Starting worker for $tq_count task queues..."
-    go run ./cmd run-worker \
+    go run ./cmd/omes run-worker \
         --scenario "$scenario" \
         --language "$LANGUAGE" \
         --server-address "$TEMPORAL_ADDRESS" \
@@ -163,7 +163,7 @@ run_scenario_multi_tq() {
     
     sleep 2
     
-    go run ./cmd run-scenario \
+    go run ./cmd/omes run-scenario \
         --scenario "$scenario" \
         --server-address "$TEMPORAL_ADDRESS" \
         --namespace "$NAMESPACE" \
@@ -195,7 +195,7 @@ run_duration_scenario() {
     
     local start_time=$(date +%s)
     
-    go run ./cmd run-scenario-with-worker \
+    go run ./cmd/omes run-scenario-with-worker \
         --scenario "$scenario" \
         --language "$LANGUAGE" \
         --server-address "$TEMPORAL_ADDRESS" \

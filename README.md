@@ -77,7 +77,7 @@ To run tests matching Temporal's nightly configuration:
 mise run setup
 
 # Run throughput_stress with upstream-like configuration
-cd omes/repo && go run ./cmd run-scenario-with-worker \
+cd omes/repo && go run ./cmd/omes run-scenario-with-worker \
   --scenario throughput_stress \
   --language go \
   --server-address localhost:7233 \
@@ -208,7 +208,7 @@ temporal operator search-attribute create \
 cd tests && uv run pytest -v --timeout=60
 
 # Run load tests
-cd omes/repo && go run ./cmd run-scenario-with-worker \
+cd omes/repo && go run ./cmd/omes run-scenario-with-worker \
   --scenario workflow_with_single_noop_activity \
   --language go \
   --iterations 100 \
@@ -341,7 +341,7 @@ Basic scenario that starts a workflow which executes a single no-op activity.
 
 ```bash
 # Quick test
-go run ./cmd run-scenario-with-worker \
+go run ./cmd/omes run-scenario-with-worker \
   --scenario workflow_with_single_noop_activity \
   --language go \
   --iterations 100 \
@@ -361,7 +361,7 @@ go run ./cmd run-scenario-with-worker \
 Comprehensive stress test with child workflows and continue-as-new.
 
 ```bash
-go run ./cmd run-scenario-with-worker \
+go run ./cmd/omes run-scenario-with-worker \
   --scenario throughput_stress \
   --language go \
   --iterations 10 \
