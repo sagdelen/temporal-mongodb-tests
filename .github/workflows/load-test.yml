@@ -52,9 +52,13 @@ env:
 
 jobs:
   validate:
-    name: Validate ${{ github.event.inputs.temporal_version }}
+    name: Validate ${{ github.event.inputs.temporal_version }} (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 400
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event.inputs.run_load == 'true' && github.event.inputs.load_mode == 'weekly' && '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]' || '[1]') }}
 
     steps:
       - name: 🔍 Validate image tag exists
@@ -127,7 +131,7 @@ jobs:
 
       - name: Run E2E Tests
         id: e2e
-        if: ${{ github.event.inputs.run_e2e == 'true' }}
+        if: ${{ github.event.inputs.run_e2e == 'true' && matrix.shard == 1 }}
         run: |
           echo "Running 329 E2E tests..."
           mise run tests
@@ -136,17 +140,22 @@ jobs:
         id: load
         if: ${{ github.event.inputs.run_load == 'true' }}
         # Fail fast on a hung scenario instead of running into the 6h job limit.
-        timeout-minutes: ${{ fromJSON('{"quick":15,"standard":30,"full":240,"nightly":240,"weekly":350,"custom":350}')[github.event.inputs.load_mode] }}
+        timeout-minutes: ${{ fromJSON('{"quick":15,"standard":30,"full":240,"nightly":240,"weekly":330,"custom":350}')[github.event.inputs.load_mode] }}
         env:
           LOAD_TEST_SUMMARY: ${{ env.LOAD_TEST_SUMMARY }}
           TEMPORAL_IMAGE_TAG: ${{ github.event.inputs.temporal_version }}
           DEBUG_LOGS: ${{ github.event.inputs.debug_logs }}
-          CUSTOM_ITERATIONS: ${{ github.event.inputs.custom_iterations }}
-          CUSTOM_CONCURRENCY: ${{ github.event.inputs.custom_concurrency }}
+          CUSTOM_ITERATIONS: ${{ github.event.inputs.load_mode == 'weekly' && '475' || github.event.inputs.custom_iterations }}
+          CUSTOM_CONCURRENCY: ${{ github.event.inputs.load_mode == 'weekly' && '50' || github.event.inputs.custom_concurrency }}
           SKIP_CONFIRMATION: "true"
         run: |
           echo "Running load tests (mode: ${{ github.event.inputs.load_mode }})..."
-          mise run load:${{ github.event.inputs.load_mode }}
+          if [ "${{ github.event.inputs.load_mode }}" = "weekly" ]; then
+            echo "Weekly shard ${{ matrix.shard }}/20: 475 iterations"
+            mise run load:custom
+          else
+            mise run load:${{ github.event.inputs.load_mode }}
+          fi
 
       - name: Dump Temporal server logs
         if: failure() || cancelled()
@@ -212,6 +221,8 @@ jobs:
           E2E_RESULT="${{ steps.e2e.outcome }}"
           if [ "${{ github.event.inputs.run_e2e }}" != "true" ]; then
             echo "| 🧪 E2E tests (329) | ⏭️ Skipped (disabled) |" >> $GITHUB_STEP_SUMMARY
+          elif [ "${{ matrix.shard }}" != "1" ]; then
+            echo "| 🧪 E2E tests (329) | ⏭️ Run on shard 1 |" >> $GITHUB_STEP_SUMMARY
           elif [ "$E2E_RESULT" = "success" ]; then
             echo "| 🧪 E2E tests (329) | ✅ Passed |" >> $GITHUB_STEP_SUMMARY
           elif [ "$E2E_RESULT" = "failure" ]; then

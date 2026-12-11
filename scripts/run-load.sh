@@ -13,8 +13,8 @@
 #   quick     - 100 iterations (~10s)     - Development sanity check
 #   standard  - ~600 iterations (~2min)   - PR/Release validation
 #   full      - Extended stress (~5min)   - Comprehensive validation
-#   nightly   - ~1h throughput_stress    - Upstream-compatible nightly
-#   weekly    - 24h throughput_stress     - Upstream-compatible weekly
+#   nightly   - 2,500 throughput_stress iterations
+#   weekly    - 9,500 throughput_stress iterations (local, unsharded)
 #
 # =============================================================================
 set -e
@@ -292,22 +292,21 @@ case "$MODE" in
         ;;
         
     nightly)
-        log_section "Nightly Stress Test (~1 hour)"
+        log_section "Nightly Stress Test (2500 iterations)"
         log_warn "⏱️  Extended throughput_stress validation"
         log_info ""
         
-        # ~1 hour: 2500 iterations at ~2.1s each
         run_scenario "throughput_stress" 2500 50 "" 1
         ;;
         
     weekly)
-        log_section "Weekly Stress Test (~5.5 hours)"
+        log_section "Weekly Stress Test (9500 iterations)"
         log_warn "⏱️  Deep throughput_stress validation"
         log_info ""
         
         # Safety confirmation for long test
         if [[ "${SKIP_CONFIRMATION:-}" != "true" ]]; then
-            echo -e "${YELLOW}Are you sure you want to run a ~5.5 hour test? (yes/no):${NC} "
+            echo -e "${YELLOW}Are you sure you want to run a 9500-iteration test? (yes/no):${NC} "
             read -r confirm
             if [[ "$confirm" != "yes" ]]; then
                 log_warn "Aborted."
@@ -315,7 +314,6 @@ case "$MODE" in
             fi
         fi
         
-        # ~5.5 hours: 9500 iterations at ~2.1s each
         run_scenario "throughput_stress" 9500 50 "" 1
         ;;
         
