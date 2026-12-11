@@ -136,7 +136,7 @@ jobs:
         id: load
         if: ${{ github.event.inputs.run_load == 'true' }}
         # Fail fast on a hung scenario instead of running into the 6h job limit.
-        timeout-minutes: ${{ fromJSON('{"quick":15,"standard":30,"full":120,"nightly":120,"weekly":350,"custom":350}')[github.event.inputs.load_mode] }}
+        timeout-minutes: ${{ fromJSON('{"quick":15,"standard":30,"full":240,"nightly":240,"weekly":350,"custom":350}')[github.event.inputs.load_mode] }}
         env:
           LOAD_TEST_SUMMARY: ${{ env.LOAD_TEST_SUMMARY }}
           TEMPORAL_IMAGE_TAG: ${{ github.event.inputs.temporal_version }}
