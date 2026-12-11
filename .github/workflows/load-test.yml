@@ -164,9 +164,11 @@ jobs:
             mise run load:${{ github.event.inputs.load_mode }}
           fi
 
-      - name: Dump Temporal server logs
+      - name: Dump container logs
         if: failure() || cancelled()
-        run: docker logs temporal-mongodb-server 2>&1 | tail -500 || true
+        run: |
+          docker logs --tail 200 temporal-mongodb-db 2>&1 || true
+          docker logs --tail 500 temporal-mongodb-server 2>&1 || true
 
       - name: Teardown
         if: always()
