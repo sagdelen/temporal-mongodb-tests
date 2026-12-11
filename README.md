@@ -414,6 +414,8 @@ temporal-mongodb-tests/
 | `MONGODB_VERSION`    | `7.0`              | MongoDB version                    |
 | `DOCKER_REGISTRY`    | `agdelen`          | Docker registry for Temporal image |
 
+In GitHub Actions, `mongodb_version` selects the exact `mongo` image tag (for example, `8.0.40`). The workflow verifies the container's image before running tests.
+
 ### Docker Images
 
 | Image                     | Description                          |

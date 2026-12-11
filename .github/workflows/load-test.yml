@@ -110,8 +110,15 @@ jobs:
           MONGODB_VERSION: ${{ github.event.inputs.mongodb_version }}
         run: |
           echo "Testing agdelen/temporal:${{ github.event.inputs.temporal_version }}"
-          echo "MongoDB: ${{ github.event.inputs.mongodb_version }}"
+          echo "MongoDB: $MONGODB_VERSION"
           mise run setup
+
+          RUNNING_MONGODB_IMAGE=$(docker inspect --format '{{.Config.Image}}' temporal-mongodb-db)
+          if [ "$RUNNING_MONGODB_IMAGE" != "mongo:$MONGODB_VERSION" ]; then
+            echo "::error::Expected mongo:$MONGODB_VERSION but found $RUNNING_MONGODB_IMAGE"
+            exit 1
+          fi
+          echo "Verified MongoDB image: $RUNNING_MONGODB_IMAGE"
 
       - name: Wait for Temporal
         run: |
