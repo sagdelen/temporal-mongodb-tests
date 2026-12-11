@@ -135,6 +135,8 @@ jobs:
       - name: Run Load Tests
         id: load
         if: ${{ github.event.inputs.run_load == 'true' }}
+        # Fail fast on a hung scenario instead of running into the 6h job limit.
+        timeout-minutes: ${{ fromJSON('{"quick":15,"standard":30,"full":120,"nightly":120,"weekly":350,"custom":350}')[github.event.inputs.load_mode] }}
         env:
           LOAD_TEST_SUMMARY: ${{ env.LOAD_TEST_SUMMARY }}
           TEMPORAL_IMAGE_TAG: ${{ github.event.inputs.temporal_version }}
@@ -145,6 +147,10 @@ jobs:
         run: |
           echo "Running load tests (mode: ${{ github.event.inputs.load_mode }})..."
           mise run load:${{ github.event.inputs.load_mode }}
+
+      - name: Dump Temporal server logs
+        if: failure() || cancelled()
+        run: docker logs temporal-mongodb-server 2>&1 | tail -500 || true
 
       - name: Teardown
         if: always()

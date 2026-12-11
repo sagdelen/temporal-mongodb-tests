@@ -1,0 +1,9 @@
+# Dynamic config for the Temporal server under test.
+#
+# Nexus operations need a callback URL to report async completion. The image ships an
+# empty dynamic config, which leaves component.nexusoperations.callback.endpoint.template
+# "unset": every Nexus operation is then retried forever and omes throughput_stress hangs.
+# "temporal://system" routes worker-target callbacks inside the server, so no extra
+# frontend HTTP port is needed.
+component.nexusoperations.useSystemCallbackURL:
+  - value: true
