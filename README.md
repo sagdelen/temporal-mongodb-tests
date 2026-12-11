@@ -66,7 +66,7 @@ We provide **comparable test coverage** through:
 | **Load Tests** | Multiple omes scenarios | Similar to nightly runs |
 | **Stress Tests** | `throughput_stress` with child workflows | Same scenario as upstream |
 
-**Note:** While we don't run 24-hour weekly tests in CI (cost/time constraints), the same scenarios can be run locally for extended validation before major releases.
+**Note:** CI's weekly load mode splits its 9,500-iteration `throughput_stress` workload into four parallel 2,375-iteration jobs. Each shard starts its own Temporal/MongoDB environment, so this covers the total workload but is not a continuous soak test against one database. The full 24-hour upstream weekly test is not run in CI (cost/time constraints).
 
 ### Running Upstream-Compatible Tests
 
