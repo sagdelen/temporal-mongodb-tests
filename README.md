@@ -66,9 +66,9 @@ We provide **comparable test coverage** through:
 | **Load Tests** | Multiple omes scenarios | Similar to nightly runs |
 | **Stress Tests** | `throughput_stress` with child workflows | Same scenario as upstream |
 
-**Note:** CI's weekly load mode splits its 9,500-iteration `throughput_stress` workload into four parallel 2,375-iteration jobs. Each shard starts its own Temporal/MongoDB environment, so this covers the total workload but is not a continuous soak test against one database. The full 24-hour upstream weekly test is not run in CI (cost/time constraints).
+**Note:** CI's weekly load mode splits its 9,500-iteration `throughput_stress` workload into 20 independent jobs of 475 iterations each, without a workflow-level parallelism limit. Each shard starts its own Temporal/MongoDB environment, so this covers the total workload but is not a continuous soak test against one database. The full 24-hour upstream weekly test is not run in CI (cost/time constraints).
 
-The December 11, 2026 nightly run completed 2,500 iterations in 6,941 seconds (about 116 minutes). At the same rate, a weekly shard would take about 110 minutes plus setup and, on shard 1, E2E tests. This is an estimate, not a guarantee: performance and runner availability vary. Each weekly load step has a 330-minute timeout, and its job has a 360-minute limit.
+The December 11, 2026 nightly run completed 2,500 iterations in 6,941 seconds (about 116 minutes). A linear estimate gives about 22 minutes for a 475-iteration shard, plus setup and, on shard 1, E2E tests. Shard startup overhead, performance and runner availability vary, so this is not a completion guarantee. Each weekly load step has a 330-minute timeout, and its job has a 360-minute limit. Jobs beyond available runner capacity wait in a queue.
 
 ### Running Upstream-Compatible Tests
 

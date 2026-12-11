@@ -58,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(github.event.inputs.run_load == 'true' && github.event.inputs.load_mode == 'weekly' && '[1,2,3,4]' || '[1]') }}
+        shard: ${{ fromJSON(github.event.inputs.run_load == 'true' && github.event.inputs.load_mode == 'weekly' && '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]' || '[1]') }}
 
     steps:
       - name: 🔍 Validate image tag exists
@@ -145,13 +145,13 @@ jobs:
           LOAD_TEST_SUMMARY: ${{ env.LOAD_TEST_SUMMARY }}
           TEMPORAL_IMAGE_TAG: ${{ github.event.inputs.temporal_version }}
           DEBUG_LOGS: ${{ github.event.inputs.debug_logs }}
-          CUSTOM_ITERATIONS: ${{ github.event.inputs.load_mode == 'weekly' && '2375' || github.event.inputs.custom_iterations }}
+          CUSTOM_ITERATIONS: ${{ github.event.inputs.load_mode == 'weekly' && '475' || github.event.inputs.custom_iterations }}
           CUSTOM_CONCURRENCY: ${{ github.event.inputs.load_mode == 'weekly' && '50' || github.event.inputs.custom_concurrency }}
           SKIP_CONFIRMATION: "true"
         run: |
           echo "Running load tests (mode: ${{ github.event.inputs.load_mode }})..."
           if [ "${{ github.event.inputs.load_mode }}" = "weekly" ]; then
-            echo "Weekly shard ${{ matrix.shard }}/4: 2375 iterations"
+            echo "Weekly shard ${{ matrix.shard }}/20: 475 iterations"
             mise run load:custom
           else
             mise run load:${{ github.event.inputs.load_mode }}
