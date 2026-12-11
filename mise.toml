@@ -43,11 +43,11 @@ rm -rf tests/.venv
 """
 
 [tasks."load:nightly"]
-description = "Run nightly load test (matches upstream Temporal's nightly - ~2h5m)"
+description = "Run nightly load test (2500 throughput_stress iterations)"
 run = "./scripts/run-load.sh nightly"
 
 [tasks."load:weekly"]
-description = "Run weekly load test (matches upstream Temporal's weekly - 24h)"
+description = "Run weekly load test locally (9500 throughput_stress iterations)"
 run = "./scripts/run-load.sh weekly"
 
 [tasks."load:custom"]

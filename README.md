@@ -68,6 +68,8 @@ We provide **comparable test coverage** through:
 
 **Note:** CI's weekly load mode splits its 9,500-iteration `throughput_stress` workload into four parallel 2,375-iteration jobs. Each shard starts its own Temporal/MongoDB environment, so this covers the total workload but is not a continuous soak test against one database. The full 24-hour upstream weekly test is not run in CI (cost/time constraints).
 
+The December 11, 2026 nightly run completed 2,500 iterations in 6,941 seconds (about 116 minutes). At the same rate, a weekly shard would take about 110 minutes plus setup and, on shard 1, E2E tests. This is an estimate, not a guarantee: performance and runner availability vary. Each weekly load step has a 330-minute timeout, and its job has a 360-minute limit.
+
 ### Running Upstream-Compatible Tests
 
 To run tests matching Temporal's nightly configuration:

@@ -57,7 +57,6 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix:
         shard: ${{ fromJSON(github.event.inputs.run_load == 'true' && github.event.inputs.load_mode == 'weekly' && '[1,2,3,4]' || '[1]') }}
 
@@ -141,7 +140,7 @@ jobs:
         id: load
         if: ${{ github.event.inputs.run_load == 'true' }}
         # Fail fast on a hung scenario instead of running into the 6h job limit.
-        timeout-minutes: ${{ fromJSON('{"quick":15,"standard":30,"full":240,"nightly":240,"weekly":240,"custom":350}')[github.event.inputs.load_mode] }}
+        timeout-minutes: ${{ fromJSON('{"quick":15,"standard":30,"full":240,"nightly":240,"weekly":330,"custom":350}')[github.event.inputs.load_mode] }}
         env:
           LOAD_TEST_SUMMARY: ${{ env.LOAD_TEST_SUMMARY }}
           TEMPORAL_IMAGE_TAG: ${{ github.event.inputs.temporal_version }}
@@ -222,6 +221,8 @@ jobs:
           E2E_RESULT="${{ steps.e2e.outcome }}"
           if [ "${{ github.event.inputs.run_e2e }}" != "true" ]; then
             echo "| 🧪 E2E tests (329) | ⏭️ Skipped (disabled) |" >> $GITHUB_STEP_SUMMARY
+          elif [ "${{ matrix.shard }}" != "1" ]; then
+            echo "| 🧪 E2E tests (329) | ⏭️ Run on shard 1 |" >> $GITHUB_STEP_SUMMARY
           elif [ "$E2E_RESULT" = "success" ]; then
             echo "| 🧪 E2E tests (329) | ✅ Passed |" >> $GITHUB_STEP_SUMMARY
           elif [ "$E2E_RESULT" = "failure" ]; then
