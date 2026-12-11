@@ -110,8 +110,15 @@ jobs:
           MONGODB_VERSION: ${{ github.event.inputs.mongodb_version }}
         run: |
           echo "Testing agdelen/temporal:${{ github.event.inputs.temporal_version }}"
-          echo "MongoDB: ${{ github.event.inputs.mongodb_version }}"
+          echo "MongoDB: $MONGODB_VERSION"
           mise run setup
+
+          RUNNING_MONGODB_IMAGE=$(docker inspect --format '{{.Config.Image}}' temporal-mongodb-db)
+          if [ "$RUNNING_MONGODB_IMAGE" != "mongo:$MONGODB_VERSION" ]; then
+            echo "::error::Expected mongo:$MONGODB_VERSION but found $RUNNING_MONGODB_IMAGE"
+            exit 1
+          fi
+          echo "Verified MongoDB image: $RUNNING_MONGODB_IMAGE"
 
       - name: Wait for Temporal
         run: |
@@ -157,9 +164,11 @@ jobs:
             mise run load:${{ github.event.inputs.load_mode }}
           fi
 
-      - name: Dump Temporal server logs
+      - name: Dump container logs
         if: failure() || cancelled()
-        run: docker logs temporal-mongodb-server 2>&1 | tail -500 || true
+        run: |
+          docker logs --tail 200 temporal-mongodb-db 2>&1 || true
+          docker logs --tail 500 temporal-mongodb-server 2>&1 || true
 
       - name: Teardown
         if: always()
