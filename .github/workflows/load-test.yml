@@ -30,15 +30,20 @@ on:
           - nightly
           - weekly
           - custom
+          - soak
         default: "standard"
       custom_iterations:
         description: "⚡ ONLY for custom mode - iteration count (ignored otherwise)"
         type: string
         default: "100"
       custom_concurrency:
-        description: "⚡ ONLY for custom mode - concurrency (ignored otherwise)"
+        description: "⚡ Concurrency for custom and soak modes"
         type: string
         default: "50"
+      soak_duration_minutes:
+        description: "Soak mode: minutes of load (1-300)"
+        type: string
+        default: "300"
       debug_logs:
         description: "Enable debug logs (verbose output)"
         type: boolean
@@ -61,6 +66,30 @@ jobs:
         shard: ${{ fromJSON(github.event.inputs.run_load == 'true' && github.event.inputs.load_mode == 'weekly' && '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]' || '[1]') }}
 
     steps:
+      - name: Record job start
+        id: clock
+        run: echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Validate soak settings
+        if: ${{ github.event.inputs.run_load == 'true' && github.event.inputs.load_mode == 'soak' }}
+        env:
+          DURATION: ${{ github.event.inputs.soak_duration_minutes }}
+          CONCURRENCY: ${{ github.event.inputs.custom_concurrency }}
+          RUN_E2E: ${{ github.event.inputs.run_e2e }}
+        run: |
+          if [[ ! "$DURATION" =~ ^[1-9][0-9]{0,2}$ ]] || (( DURATION > 300 )); then
+            echo "::error::Soak duration must be an integer between 1 and 300 minutes"
+            exit 1
+          fi
+          if [[ ! "$CONCURRENCY" =~ ^[1-9][0-9]{0,5}$ ]]; then
+            echo "::error::Soak concurrency must be a positive integer"
+            exit 1
+          fi
+          if [[ "$RUN_E2E" == "true" ]]; then
+            echo "::error::Run E2E separately to reserve the soak job's time budget"
+            exit 1
+          fi
+
       - name: 🔍 Validate image tag exists
         id: validate_tag
         run: |
@@ -147,22 +176,51 @@ jobs:
         id: load
         if: ${{ github.event.inputs.run_load == 'true' }}
         # Fail fast on a hung scenario instead of running into the 6h job limit.
-        timeout-minutes: ${{ fromJSON('{"quick":15,"standard":30,"full":240,"nightly":240,"weekly":330,"custom":350}')[github.event.inputs.load_mode] }}
+        timeout-minutes: ${{ fromJSON('{"quick":15,"standard":30,"full":240,"nightly":240,"weekly":330,"custom":350,"soak":335}')[github.event.inputs.load_mode] }}
         env:
           LOAD_TEST_SUMMARY: ${{ env.LOAD_TEST_SUMMARY }}
           TEMPORAL_IMAGE_TAG: ${{ github.event.inputs.temporal_version }}
           DEBUG_LOGS: ${{ github.event.inputs.debug_logs }}
           CUSTOM_ITERATIONS: ${{ github.event.inputs.load_mode == 'weekly' && '475' || github.event.inputs.custom_iterations }}
           CUSTOM_CONCURRENCY: ${{ github.event.inputs.load_mode == 'weekly' && '50' || github.event.inputs.custom_concurrency }}
+          SOAK_CONCURRENCY: ${{ github.event.inputs.custom_concurrency }}
+          SOAK_DURATION_MINUTES: ${{ github.event.inputs.soak_duration_minutes }}
+          SOAK_RESULTS_DIR: /tmp/temporal-soak
+          JOB_START: ${{ steps.clock.outputs.start }}
           SKIP_CONFIRMATION: "true"
         run: |
           echo "Running load tests (mode: ${{ github.event.inputs.load_mode }})..."
+          if [ "${{ github.event.inputs.load_mode }}" = "soak" ]; then
+            elapsed=$(( $(date +%s) - JOB_START ))
+            required=$(( (SOAK_DURATION_MINUTES + 30) * 60 ))
+            if (( elapsed + required > 350 * 60 )); then
+              echo "::error::Insufficient job time remains for load, drain, and reporting"
+              exit 1
+            fi
+          fi
           if [ "${{ github.event.inputs.load_mode }}" = "weekly" ]; then
             echo "Weekly shard ${{ matrix.shard }}/20: 475 iterations"
             mise run load:custom
           else
             mise run load:${{ github.event.inputs.load_mode }}
           fi
+
+      - name: Collect soak diagnostics
+        if: ${{ always() && github.event.inputs.run_load == 'true' && github.event.inputs.load_mode == 'soak' && steps.setup.outcome == 'success' }}
+        run: |
+          mkdir -p /tmp/temporal-soak
+          docker logs temporal-mongodb-server > /tmp/temporal-soak/server.log 2>&1
+          docker logs temporal-mongodb-db > /tmp/temporal-soak/mongodb.log 2>&1
+          df -h > /tmp/temporal-soak/disk-usage.txt
+
+      - name: Upload soak diagnostics
+        if: ${{ always() && github.event.inputs.run_load == 'true' && github.event.inputs.load_mode == 'soak' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-diagnostics
+          path: /tmp/temporal-soak/
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Dump container logs
         if: failure() || cancelled()

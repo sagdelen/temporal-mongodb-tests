@@ -70,6 +70,10 @@ We provide **comparable test coverage** through:
 
 The December 11, 2026 nightly run completed 2,500 iterations in 6,941 seconds (about 116 minutes). A linear estimate gives about 22 minutes for a 475-iteration shard, plus setup and, on shard 1, E2E tests. Shard startup overhead, performance and runner availability vary, so this is not a completion guarantee. Each weekly load step has a 330-minute timeout, and its job has a 360-minute limit. Jobs beyond available runner capacity wait in a queue.
 
+The `soak` mode instead runs `throughput_stress` in one Temporal/MongoDB environment. It starts iterations for 1–300 minutes (default 300), then allows up to 20 minutes for in-flight iterations and final checks. The concurrency input sets the maximum simultaneous iterations, not a requests-per-second target. Run E2E separately to preserve the job's time budget. CI uploads omes results, metrics, logs, and sampled container resource usage as `soak-diagnostics`; review server warnings and errors as well as the omes outcome. The load generator and containers share the runner, so runner saturation can limit the measured throughput.
+
+Locally, run `SOAK_DURATION_MINUTES=300 SOAK_CONCURRENCY=50 mise run load:soak`. The mode requires `jq`, `docker`, `curl`, `timeout`, and an available localhost port 19090. Omes is still cloned from its current upstream main branch.
+
 ### Running Upstream-Compatible Tests
 
 To run tests matching Temporal's nightly configuration:

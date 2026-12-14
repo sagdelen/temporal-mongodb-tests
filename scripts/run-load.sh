@@ -15,6 +15,7 @@
 #   full      - Extended stress (~5min)   - Comprehensive validation
 #   nightly   - 2,500 throughput_stress iterations
 #   weekly    - 9,500 throughput_stress iterations (local, unsharded)
+#   soak      - Duration-based throughput_stress in one environment
 #
 # =============================================================================
 set -e
@@ -41,6 +42,9 @@ LANGUAGE="go"
 MODE="${1:-quick}"
 CUSTOM_ITERATIONS="${2:-100}"
 CUSTOM_CONCURRENCY="${3:-50}"
+SOAK_DURATION_MINUTES="${SOAK_DURATION_MINUTES:-300}"
+SOAK_CONCURRENCY="${SOAK_CONCURRENCY:-50}"
+SOAK_RESULTS_DIR="${SOAK_RESULTS_DIR:-/tmp/temporal-soak}"
 
 # Debug mode (set DEBUG_LOGS=true for verbose output)
 LOG_LEVEL="info"
@@ -212,6 +216,86 @@ run_duration_scenario() {
     add_phase "$phase_num" "$scenario" "-" "-" "$duration" "~" "duration: $test_duration"
 }
 
+run_soak() {
+    if [[ ! "$SOAK_DURATION_MINUTES" =~ ^[1-9][0-9]{0,2}$ ]] || (( SOAK_DURATION_MINUTES > 300 )); then
+        log_error "SOAK_DURATION_MINUTES must be an integer between 1 and 300"
+        return 1
+    fi
+    if [[ ! "$SOAK_CONCURRENCY" =~ ^[1-9][0-9]{0,5}$ ]]; then
+        log_error "SOAK_CONCURRENCY must be a positive integer"
+        return 1
+    fi
+
+    mkdir -p "$SOAK_RESULTS_DIR"
+    local run_id="mongo-soak-$(date +%s)-$RANDOM"
+    local result_file="$SOAK_RESULTS_DIR/$run_id-result.json"
+    local log_file="$SOAK_RESULTS_DIR/$run_id-omes.log"
+    local stats_file="$SOAK_RESULTS_DIR/$run_id-container-stats.log"
+    local metrics_file="$SOAK_RESULTS_DIR/$run_id-omes-metrics.log"
+    local start_time
+    start_time=$(date +%s)
+
+    log_info "Duration: ${SOAK_DURATION_MINUTES}m | Concurrency: $SOAK_CONCURRENCY"
+    log_info "Omes revision: $(git rev-parse HEAD)"
+    log_info "Omes output: $log_file"
+    go run ./cmd/omes run-scenario-with-worker \
+        --scenario throughput_stress \
+        --language "$LANGUAGE" \
+        --server-address "$TEMPORAL_ADDRESS" \
+        --namespace "$NAMESPACE" \
+        --run-id "$run_id" \
+        --duration "${SOAK_DURATION_MINUTES}m" \
+        --timeout "$((SOAK_DURATION_MINUTES + 20))m" \
+        --max-concurrent "$SOAK_CONCURRENCY" \
+        --log-level "$LOG_LEVEL" \
+        --do-not-register-search-attributes \
+        --prom-listen-address 127.0.0.1:19090 \
+        --export-result-file "$result_file" \
+        --export-result-interval 1m > "$log_file" 2>&1 &
+    local omes_pid=$!
+    WORKER_PIDS+=("$omes_pid")
+
+    (
+        while kill -0 "$omes_pid" 2>/dev/null; do
+            echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')]" >> "$stats_file"
+            if ! timeout 15s docker stats --no-stream temporal-mongodb-server temporal-mongodb-db >> "$stats_file" 2>&1; then
+                log_warn "Container stats collection failed; see $stats_file"
+            fi
+            if metrics=$(curl --noproxy '*' --silent --fail --max-time 10 http://127.0.0.1:19090/metrics); then
+                printf '# %s\n%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$metrics" >> "$metrics_file"
+            else
+                log_warn "Omes metrics endpoint not yet available or scrape failed"
+            fi
+            if [ -s "$result_file" ]; then
+                echo "Omes progress: $(jq -c '{outcome, iterations}' "$result_file")"
+            fi
+            sleep 60
+        done
+    ) &
+    local monitor_pid=$!
+    WORKER_PIDS+=("$monitor_pid")
+
+    local status=0
+    wait "$omes_pid" || status=$?
+    kill "$monitor_pid" 2>/dev/null || true
+    wait "$monitor_pid" 2>/dev/null || true
+    WORKER_PIDS=()
+    if (( status != 0 )); then
+        log_error "Omes failed with exit code $status"
+        tail -100 "$log_file"
+        return "$status"
+    fi
+    if ! jq -e '.outcome == "passed" and .iterations.started > 0 and .iterations.failed == 0 and .iterations.started == .iterations.succeeded' "$result_file" > /dev/null; then
+        log_error "Omes result is missing, invalid, or incomplete: $result_file"
+        return 1
+    fi
+
+    local duration=$(( $(date +%s) - start_time ))
+    local iterations
+    iterations=$(jq -r '.iterations.succeeded' "$result_file")
+    add_phase 1 "throughput_stress" "$iterations" "$SOAK_CONCURRENCY" "$duration" "~" "load: ${SOAK_DURATION_MINUTES}m; see omes result for counts"
+}
+
 # Upstream-compatible throughput_stress runner
 write_summary() {
     cat > "$SUMMARY_FILE" << EOF
@@ -232,7 +316,7 @@ EOF
 
 **📈 Summary:**
 - **Total Duration:** ${TOTAL_DURATION}s (~$((TOTAL_DURATION / 60))m $((TOTAL_DURATION % 60))s)
-- **Total Workflows:** ~${TOTAL_WORKFLOWS}
+- **Total Workflows:** $(if [[ "$MODE" == "soak" ]]; then echo "See omes result"; else echo "~${TOTAL_WORKFLOWS}"; fi)
 - **Mode:** \`$MODE\`
 
 EOF
@@ -322,10 +406,15 @@ case "$MODE" in
         log_info "Iterations: $CUSTOM_ITERATIONS, Concurrency: $CUSTOM_CONCURRENCY"
         run_scenario "throughput_stress" "$CUSTOM_ITERATIONS" "$CUSTOM_CONCURRENCY" "" 1
         ;;
+
+    soak)
+        log_section "Single-Environment Soak Test"
+        run_soak
+        ;;
         
     *)
         log_error "Unknown mode: $MODE"
-        echo "Usage: $0 [quick|standard|full|nightly|weekly|custom] [iterations] [concurrency]"
+        echo "Usage: $0 [quick|standard|full|nightly|weekly|custom|soak] [iterations] [concurrency]"
         exit 1
         ;;
 esac
@@ -337,6 +426,10 @@ write_summary
 echo ""
 echo "╔════════════════════════════════════════════════════════════════╗"
 echo "║  ✓ Load tests completed successfully                           ║"
-echo "║  📊 Total: ~${TOTAL_WORKFLOWS} workflows in ${TOTAL_DURATION}s                         ║"
+if [[ "$MODE" == "soak" ]]; then
+    echo "║  📊 Duration: ${TOTAL_DURATION}s (see omes result for workflow counts)"
+else
+    echo "║  📊 Total: ~${TOTAL_WORKFLOWS} workflows in ${TOTAL_DURATION}s                         ║"
+fi
 echo "╚════════════════════════════════════════════════════════════════╝"
 echo ""
