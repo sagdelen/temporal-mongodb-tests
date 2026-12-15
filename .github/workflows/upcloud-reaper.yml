@@ -1,0 +1,24 @@
+name: UpCloud orphan recovery
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reap:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Recover finished or expired runs
+        env:
+          UPCLOUD_API_TOKEN: ${{ secrets.UPCLOUD_API_TOKEN }}
+          GH_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
+        run: python3 scripts/upcloud-runner.py reap

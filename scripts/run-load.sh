@@ -16,6 +16,7 @@
 #   nightly   - 2,500 throughput_stress iterations
 #   weekly    - 9,500 throughput_stress iterations (local, unsharded)
 #   soak      - Duration-based throughput_stress in one environment
+#   fixed10k  - 10,000 throughput_stress iterations in one environment
 #
 # =============================================================================
 set -e
@@ -296,6 +297,35 @@ run_soak() {
     add_phase 1 "throughput_stress" "$iterations" "$SOAK_CONCURRENCY" "$duration" "~" "load: ${SOAK_DURATION_MINUTES}m; see omes result for counts"
 }
 
+run_fixed10k() {
+    local results_dir="${FIXED_RESULTS_DIR:-/tmp/temporal-fixed10k}"
+    local result_file="$results_dir/omes-result.json"
+    local run_id="mongo-fixed10k-$(date +%s)-$RANDOM"
+    local start_time
+    mkdir -p "$results_dir"
+    rm -f "$result_file"
+    start_time=$(date +%s)
+    log_info "Omes revision: $(git rev-parse HEAD)"
+    go run ./cmd/omes run-scenario-with-worker \
+        --scenario throughput_stress \
+        --language "$LANGUAGE" \
+        --server-address "$TEMPORAL_ADDRESS" \
+        --namespace "$NAMESPACE" \
+        --run-id "$run_id" \
+        --iterations 10000 \
+        --max-concurrent 50 \
+        --timeout 18h \
+        --log-level "$LOG_LEVEL" \
+        --do-not-register-search-attributes \
+        --export-result-file "$result_file" \
+        --export-result-interval 1m
+    if ! jq -e '.outcome == "passed" and .iterations.started == 10000 and .iterations.succeeded == 10000 and .iterations.failed == 0' "$result_file" > /dev/null; then
+        log_error "Omes result is missing, invalid, or incomplete: $result_file"
+        return 1
+    fi
+    add_phase 1 "throughput_stress" 10000 50 "$(( $(date +%s) - start_time ))" "~" "see omes result for counts"
+}
+
 # Upstream-compatible throughput_stress runner
 write_summary() {
     cat > "$SUMMARY_FILE" << EOF
@@ -316,7 +346,7 @@ EOF
 
 **📈 Summary:**
 - **Total Duration:** ${TOTAL_DURATION}s (~$((TOTAL_DURATION / 60))m $((TOTAL_DURATION % 60))s)
-- **Total Workflows:** $(if [[ "$MODE" == "soak" ]]; then echo "See omes result"; else echo "~${TOTAL_WORKFLOWS}"; fi)
+- **Total Workflows:** $(if [[ "$MODE" == "soak" || "$MODE" == "fixed10k" ]]; then echo "See omes result"; else echo "~${TOTAL_WORKFLOWS}"; fi)
 - **Mode:** \`$MODE\`
 
 EOF
@@ -411,10 +441,15 @@ case "$MODE" in
         log_section "Single-Environment Soak Test"
         run_soak
         ;;
+
+    fixed10k)
+        log_section "Single-Environment Fixed 10,000-Iteration Test"
+        run_fixed10k
+        ;;
         
     *)
         log_error "Unknown mode: $MODE"
-        echo "Usage: $0 [quick|standard|full|nightly|weekly|custom|soak] [iterations] [concurrency]"
+        echo "Usage: $0 [quick|standard|full|nightly|weekly|custom|soak|fixed10k] [iterations] [concurrency]"
         exit 1
         ;;
 esac
@@ -426,7 +461,7 @@ write_summary
 echo ""
 echo "╔════════════════════════════════════════════════════════════════╗"
 echo "║  ✓ Load tests completed successfully                           ║"
-if [[ "$MODE" == "soak" ]]; then
+if [[ "$MODE" == "soak" || "$MODE" == "fixed10k" ]]; then
     echo "║  📊 Duration: ${TOTAL_DURATION}s (see omes result for workflow counts)"
 else
     echo "║  📊 Total: ~${TOTAL_WORKFLOWS} workflows in ${TOTAL_DURATION}s                         ║"

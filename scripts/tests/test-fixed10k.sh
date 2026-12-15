@@ -1,0 +1,53 @@
+#!/bin/bash
+set -euo pipefail
+
+test_dir=$(mktemp -d)
+trap 'rm -rf "$test_dir"' EXIT
+mkdir -p "$test_dir/scripts" "$test_dir/omes/repo" "$test_dir/bin"
+cp "$(dirname "$0")/../run-load.sh" "$test_dir/scripts/run-load.sh"
+cat > "$test_dir/bin/git" <<'EOF'
+#!/bin/bash
+echo test-revision
+EOF
+cat > "$test_dir/bin/go" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$@" > "$TEST_DIR/args"
+if [[ "${GO_FAIL:-false}" == "true" ]]; then exit 7; fi
+while (( $# )); do
+    if [[ "$1" == "--export-result-file" ]]; then
+        shift
+        printf '%s\n' "${FAKE_RESULT:-{\"outcome\":\"passed\",\"iterations\":{\"started\":10000,\"succeeded\":10000,\"failed\":0}}}" > "$1"
+        break
+    fi
+    shift
+done
+EOF
+cat > "$test_dir/bin/jq" <<'EOF'
+#!/bin/bash
+python -c '
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+    i = data["iterations"]
+    sys.exit(not (data["outcome"] == "passed" and i["started"] == 10000 and i["succeeded"] == 10000 and i["failed"] == 0))
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+' "${@: -1}"
+EOF
+chmod +x "$test_dir/bin/"*
+export PATH="$test_dir/bin:$PATH" TEST_DIR="$test_dir"
+export FIXED_RESULTS_DIR="$test_dir/results" LOAD_TEST_SUMMARY="$test_dir/summary"
+bash "$test_dir/scripts/run-load.sh" fixed10k > "$test_dir/output"
+grep -Fx -- '--iterations' "$test_dir/args"
+grep -Fx -- '10000' "$test_dir/args"
+grep -Fx -- '50' "$test_dir/args"
+grep -Fx -- '18h' "$test_dir/args"
+if grep -Fx -- '--duration' "$test_dir/args"; then exit 1; fi
+grep -F '| 10000 | 50 |' "$test_dir/summary"
+if GO_FAIL=true bash "$test_dir/scripts/run-load.sh" fixed10k > "$test_dir/output" 2>&1; then
+    echo "Omes failure ignored"; exit 1
+fi
+if FAKE_RESULT='{"outcome":"passed","iterations":{"started":10000,"succeeded":9999,"failed":0}}' bash "$test_dir/scripts/run-load.sh" fixed10k > "$test_dir/output" 2>&1; then
+    echo "Incomplete result accepted"; exit 1
+fi
+echo "Fixed 10k runner tests passed"

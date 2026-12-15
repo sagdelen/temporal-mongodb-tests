@@ -1,0 +1,102 @@
+name: UpCloud single-instance 10k
+
+run-name: UpCloud 10k - ${{ inputs.temporal_version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      temporal_version:
+        description: "agdelen/temporal image tag"
+        required: true
+        type: string
+      mongodb_version:
+        description: "MongoDB image tag"
+        required: true
+        default: "7.0.28"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  provision:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      label: ${{ steps.runner.outputs.label }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Create and register runner
+        id: runner
+        env:
+          UPCLOUD_API_TOKEN: ${{ secrets.UPCLOUD_API_TOKEN }}
+          GH_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
+        run: python3 scripts/upcloud-runner.py provision
+
+  test:
+    needs: provision
+    runs-on: ${{ needs.provision.outputs.label }}
+    timeout-minutes: 1200
+    env:
+      TEMPORAL_IMAGE_TAG: ${{ inputs.temporal_version }}
+      MONGODB_VERSION: ${{ inputs.mongodb_version }}
+      NAMESPACE: temporal-mongodb
+      TEMPORAL_ADDRESS: localhost:7233
+      FIXED_RESULTS_DIR: /tmp/temporal-fixed10k
+      LOAD_TEST_SUMMARY: /tmp/temporal-fixed10k/summary.md
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - uses: astral-sh/setup-uv@v6
+      - name: Set up Temporal and MongoDB
+        run: |
+          mkdir -p "$FIXED_RESULTS_DIR"
+          ./scripts/setup.sh
+          test "$(docker inspect --format '{{.Config.Image}}' temporal-mongodb-db)" = "mongo:$MONGODB_VERSION"
+      - name: Run fixed workload
+        timeout-minutes: 1100
+        run: |
+          set -o pipefail
+          ./scripts/run-load.sh fixed10k 2>&1 | tee "$FIXED_RESULTS_DIR/omes.log"
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          mkdir -p "$FIXED_RESULTS_DIR"
+          docker logs temporal-mongodb-server > "$FIXED_RESULTS_DIR/server.log" 2>&1 || echo "Server logs unavailable"
+          docker logs temporal-mongodb-db > "$FIXED_RESULTS_DIR/mongodb.log" 2>&1 || echo "MongoDB logs unavailable"
+          df -h > "$FIXED_RESULTS_DIR/disk-usage.txt"
+          if [ -d omes/repo/.git ]; then git -C omes/repo rev-parse HEAD > "$FIXED_RESULTS_DIR/omes-revision.txt"; fi
+          if [ -f "$LOAD_TEST_SUMMARY" ]; then cat "$LOAD_TEST_SUMMARY" >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upcloud-10k-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/temporal-fixed10k/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Stop containers
+        if: always()
+        run: docker compose -f docker/docker-compose.yml down -v
+
+  cleanup:
+    if: always() && github.ref == 'refs/heads/main'
+    needs: [provision, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Delete server, disks, and runner
+        env:
+          UPCLOUD_API_TOKEN: ${{ secrets.UPCLOUD_API_TOKEN }}
+          GH_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
+        run: python3 scripts/upcloud-runner.py cleanup

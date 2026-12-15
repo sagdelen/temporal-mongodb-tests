@@ -74,6 +74,8 @@ The `soak` mode instead runs `throughput_stress` in one Temporal/MongoDB environ
 
 Locally, run `SOAK_DURATION_MINUTES=300 SOAK_CONCURRENCY=50 mise run load:soak`. The mode requires `jq`, `docker`, `curl`, `timeout`, and an available localhost port 19090. Omes is still cloned from its current upstream main branch.
 
+For an on-demand, single-instance 10,000-iteration run on a temporary UpCloud runner, see the [setup, security, cost and recovery guide](docs/upcloud-runner.md).
+
 ### Running Upstream-Compatible Tests
 
 To run tests matching Temporal's nightly configuration:
