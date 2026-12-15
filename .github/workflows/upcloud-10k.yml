@@ -128,9 +128,12 @@ jobs:
           path: ${{ env.FIXED_RESULTS_DIR }}/
           if-no-files-found: warn
           retention-days: 7
-      - name: Stop containers
-        if: always()
+      - name: Remove containers and volumes
+        if: always() && inputs.cleanup
         run: docker compose -f docker/docker-compose.yml down -v
+      - name: Stop containers without removing diagnostic state
+        if: always() && !inputs.cleanup
+        run: docker compose -f docker/docker-compose.yml stop
 
   cleanup:
     if: always() && github.ref == 'refs/heads/main' && inputs.cleanup

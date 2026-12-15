@@ -161,6 +161,8 @@ disk are named `temporal-mongodb-upcloud-<run-id>-<attempt>-retained` (disks
 append `-boot` or `-data`). The marker is assigned **at creation** so both
 cleanup paths leave the exact attempt alone even after a timeout, before
 runner registration, or while an unlabeled replacement disk is being rebuilt.
+When the test job can run its final steps, it stops the containers without
+removing them or their volumes so their state stays available for diagnosis.
 **Billing can continue even after the job ends or the VM stops.** When ready,
 manually delete that server and its disks in UpCloud, and remove any remaining
 runner registration in GitHub; the orphan reaper intentionally won't do it.
