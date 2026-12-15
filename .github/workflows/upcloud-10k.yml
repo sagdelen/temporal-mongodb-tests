@@ -91,13 +91,23 @@ jobs:
       LOAD_TEST_SUMMARY: /tmp/temporal-${{ inputs.smoke && 'fixed100' || 'fixed10k' }}/summary.md
       HOST_BIND_ADDRESS: "127.0.0.1"
       REQUIRE_LOOPBACK_PORTS: "true"
+      GOTOOLCHAIN: local
+      GOPROXY: "https://proxy.golang.org|direct"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check out Omes
+        uses: actions/checkout@v4
+        with:
+          repository: temporalio/omes
+          path: omes/repo
+          submodules: recursive
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
+          go-version-file: omes/repo/go.mod
+          cache: false
       - uses: astral-sh/setup-uv@v6
       - name: Set up Temporal and MongoDB
         run: |

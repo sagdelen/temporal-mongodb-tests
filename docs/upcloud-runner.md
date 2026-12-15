@@ -76,7 +76,13 @@ Use the Actions page or `gh run list --repo sagdelen/temporal-mongodb-tests
 --workflow upcloud-10k.yml` to find and inspect the run. The load command has
 an 18-hour hard timeout; the self-hosted job is capped at 20 hours. No claim is
 made that this workload will finish within either limit. The current upstream
-omes revision is recorded in the artifact; it is not pinned.
+omes revision is recorded in the artifact; it is not pinned. The workflow
+checks out Omes before setup and installs the Go version from that checkout's
+`go.mod` through `actions/setup-go`. `GOTOOLCHAIN=local` prevents a separate
+automatic toolchain download from the Go module proxy during the load.
+For Omes dependencies, the Go module proxy is tried first; if it fails (including
+HTTP 403 on a module archive), Go tries the source repository directly. Go's
+module checksum verification remains enabled.
 The 10k dispatch does not expose a count or smoke input: a smoke result cannot
 satisfy its 10,000-iteration success gate.
 
