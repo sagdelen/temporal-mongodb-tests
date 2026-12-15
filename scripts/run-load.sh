@@ -17,6 +17,7 @@
 #   weekly    - 9,500 throughput_stress iterations (local, unsharded)
 #   soak      - Duration-based throughput_stress in one environment
 #   fixed10k  - 10,000 throughput_stress iterations in one environment
+#   fixed100  - 100 fixed outer iterations for the separate smoke workflow
 #
 # =============================================================================
 set -e
@@ -297,13 +298,16 @@ run_soak() {
     add_phase 1 "throughput_stress" "$iterations" "$SOAK_CONCURRENCY" "$duration" "~" "load: ${SOAK_DURATION_MINUTES}m; see omes result for counts"
 }
 
-run_fixed10k() {
-    local results_dir="${FIXED_RESULTS_DIR:-/tmp/temporal-fixed10k}"
+run_fixed() {
+    local iterations=$1
+    local scenario_timeout=$2
+    local results_dir="${FIXED_RESULTS_DIR:-/tmp/temporal-$MODE}"
     local result_file="$results_dir/omes-result.json"
-    local run_id="mongo-fixed10k-$(date +%s)-$RANDOM"
+    local stats_file="$results_dir/resource-usage.log"
+    local run_id="mongo-$MODE-$(date +%s)-$RANDOM"
     local start_time
     mkdir -p "$results_dir"
-    rm -f "$result_file"
+    rm -f "$result_file" "$stats_file"
     start_time=$(date +%s)
     log_info "Omes revision: $(git rev-parse HEAD)"
     go run ./cmd/omes run-scenario-with-worker \
@@ -312,18 +316,52 @@ run_fixed10k() {
         --server-address "$TEMPORAL_ADDRESS" \
         --namespace "$NAMESPACE" \
         --run-id "$run_id" \
-        --iterations 10000 \
+        --iterations "$iterations" \
         --max-concurrent 50 \
-        --timeout 18h \
+        --timeout "$scenario_timeout" \
         --log-level "$LOG_LEVEL" \
         --do-not-register-search-attributes \
         --export-result-file "$result_file" \
-        --export-result-interval 1m
-    if ! jq -e '.outcome == "passed" and .iterations.started == 10000 and .iterations.succeeded == 10000 and .iterations.failed == 0' "$result_file" > /dev/null; then
+        --export-result-interval 1m &
+    local omes_pid=$!
+    WORKER_PIDS+=("$omes_pid")
+    (
+        sleep_pid=""
+        trap 'exit 0' TERM INT
+        trap 'if [[ -n "$sleep_pid" ]]; then kill "$sleep_pid" 2>/dev/null || true; wait "$sleep_pid" 2>/dev/null || true; fi' EXIT
+        while kill -0 "$omes_pid" 2>/dev/null; do
+            {
+                echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')]"
+                if ! timeout 15s docker stats --no-stream temporal-mongodb-server temporal-mongodb-db; then
+                    log_warn "Container stats unavailable"
+                fi
+                if ! timeout 5s vmstat 1 2; then log_warn "CPU statistics unavailable"; fi
+                if ! free -b; then log_warn "Memory statistics unavailable"; fi
+                if ! df -h; then log_warn "Disk usage unavailable"; fi
+                if ! cat /proc/diskstats; then log_warn "Disk I/O statistics unavailable"; fi
+            } >> "$stats_file" 2>&1
+            sleep 60 &
+            sleep_pid=$!
+            wait "$sleep_pid" || true
+            sleep_pid=""
+        done
+    ) &
+    local monitor_pid=$!
+    WORKER_PIDS+=("$monitor_pid")
+    local status=0
+    wait "$omes_pid" || status=$?
+    kill "$monitor_pid" 2>/dev/null || true
+    wait "$monitor_pid" 2>/dev/null || true
+    WORKER_PIDS=()
+    if (( status != 0 )); then
+        log_error "Omes failed with exit code $status"
+        return "$status"
+    fi
+    if ! jq -e ".outcome == \"passed\" and .iterations.started == $iterations and .iterations.succeeded == $iterations and .iterations.failed == 0" "$result_file" > /dev/null; then
         log_error "Omes result is missing, invalid, or incomplete: $result_file"
         return 1
     fi
-    add_phase 1 "throughput_stress" 10000 50 "$(( $(date +%s) - start_time ))" "~" "see omes result for counts"
+    add_phase 1 "throughput_stress" "$iterations" 50 "$(( $(date +%s) - start_time ))" "~" "see omes result for counts"
 }
 
 # Upstream-compatible throughput_stress runner
@@ -346,7 +384,7 @@ EOF
 
 **📈 Summary:**
 - **Total Duration:** ${TOTAL_DURATION}s (~$((TOTAL_DURATION / 60))m $((TOTAL_DURATION % 60))s)
-- **Total Workflows:** $(if [[ "$MODE" == "soak" || "$MODE" == "fixed10k" ]]; then echo "See omes result"; else echo "~${TOTAL_WORKFLOWS}"; fi)
+- **Total Workflows:** $(if [[ "$MODE" == "soak" || "$MODE" == fixed* ]]; then echo "See omes result"; else echo "~${TOTAL_WORKFLOWS}"; fi)
 - **Mode:** \`$MODE\`
 
 EOF
@@ -444,12 +482,17 @@ case "$MODE" in
 
     fixed10k)
         log_section "Single-Environment Fixed 10,000-Iteration Test"
-        run_fixed10k
+        run_fixed 10000 18h
+        ;;
+
+    fixed100)
+        log_section "Single-Environment Fixed 100-Iteration Smoke Test"
+        run_fixed 100 15m
         ;;
         
     *)
         log_error "Unknown mode: $MODE"
-        echo "Usage: $0 [quick|standard|full|nightly|weekly|custom|soak|fixed10k] [iterations] [concurrency]"
+        echo "Usage: $0 [quick|standard|full|nightly|weekly|custom|soak|fixed10k|fixed100] [iterations] [concurrency]"
         exit 1
         ;;
 esac
@@ -461,7 +504,7 @@ write_summary
 echo ""
 echo "╔════════════════════════════════════════════════════════════════╗"
 echo "║  ✓ Load tests completed successfully                           ║"
-if [[ "$MODE" == "soak" || "$MODE" == "fixed10k" ]]; then
+if [[ "$MODE" == "soak" || "$MODE" == fixed* ]]; then
     echo "║  📊 Duration: ${TOTAL_DURATION}s (see omes result for workflow counts)"
 else
     echo "║  📊 Total: ~${TOTAL_WORKFLOWS} workflows in ${TOTAL_DURATION}s                         ║"

@@ -1,0 +1,30 @@
+name: UpCloud smoke 100
+
+run-name: UpCloud smoke 100 - ${{ inputs.temporal_version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      temporal_version:
+        description: "agdelen/temporal image tag"
+        required: true
+        type: string
+      mongodb_version:
+        description: "MongoDB image tag"
+        required: true
+        default: "7.0.28"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    uses: ./.github/workflows/upcloud-10k.yml
+    with:
+      temporal_version: ${{ inputs.temporal_version }}
+      mongodb_version: ${{ inputs.mongodb_version }}
+      smoke: true
+    secrets:
+      UPCLOUD_API_TOKEN: ${{ secrets.UPCLOUD_API_TOKEN }}
+      RUNNER_ADMIN_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}

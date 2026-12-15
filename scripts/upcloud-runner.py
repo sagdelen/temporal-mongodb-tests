@@ -21,6 +21,19 @@ PLAN = "STARTER-4xCPU-16GB"
 TEMPLATE = "01000000-0000-4000-8000-000030240200"
 ZONE = "fi-hel1"
 MAX_AGE = 26 * 60 * 60
+FIREWALL_RULES = [
+    {"direction": "in", "action": "accept", "family": "IPv4", "protocol": "udp",
+     "source_port_start": "67", "source_port_end": "67",
+     "destination_port_start": "68", "destination_port_end": "68"},
+    *[
+        {"direction": "in", "action": "accept", "family": "IPv4", "protocol": "udp",
+         "source_port_start": port, "source_port_end": port,
+         "destination_port_start": "32768", "destination_port_end": "65535"}
+        for port in ("53", "123")
+    ],
+    {"direction": "out", "action": "accept"},
+    {"direction": "in", "action": "drop"},
+]
 
 
 class UpcloudError(RuntimeError):
@@ -83,7 +96,7 @@ def bootstrap(name, label, registration, download):
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y docker.io docker-compose-v2 jq netcat-openbsd curl ca-certificates
+apt-get install -y docker.io docker-compose-v2 jq netcat-openbsd curl ca-certificates procps
 systemctl stop docker.socket docker.service
 for i in {{1..60}}; do [ -b /dev/vdb ] && break; sleep 2; done
 test "$(blockdev --getsize64 /dev/vdb)" = 107374182400
@@ -108,10 +121,92 @@ runuser -u runner -- ./run.sh
 """
 
 
+def wait_stopped(uuid, stop=False):
+    for _ in range(60):
+        server = upcloud("GET", "server/" + uuid)["server"]
+        if server["state"] == "stopped":
+            return server
+        if server["state"] == "started":
+            if not stop:
+                raise RuntimeError("Server unexpectedly started before the OS boot gate")
+            try:
+                upcloud("POST", "server/" + uuid + "/stop", {"stop_server": {"stop_type": "hard"}})
+            except UpcloudError as error:
+                if error.status != 409:
+                    raise
+        elif server["state"] != "maintenance":
+            raise RuntimeError("Unexpected server state: " + server["state"])
+        time.sleep(10)
+    raise RuntimeError("Server did not reach the stopped state")
+
+
+def verify_firewall(uuid):
+    server = upcloud("GET", "server/" + uuid)["server"]
+    if server["state"] != "stopped" or server.get("firewall") != "on":
+        raise RuntimeError("Refusing OS boot: server must be stopped with the provider firewall enabled")
+    rules = upcloud("GET", "server/" + uuid + "/firewall_rule")["firewall_rules"]["firewall_rule"]
+    normalized = [
+        {key: str(value) for key, value in rule.items()
+         if key not in ("position", "comment") and value != ""}
+        for rule in rules
+    ]
+    if normalized != FIREWALL_RULES:
+        raise RuntimeError("Refusing OS boot: provider firewall rules do not match the deny-in policy")
+    return rules
+
+
+def boot_storage(server, name):
+    disks = [disk["storage"] for disk in server["storage_devices"]["storage_device"]
+             if disk["address"] == "virtio:0" and disk["storage_title"] == name + "-boot"]
+    if len(disks) != 1:
+        raise RuntimeError("Expected exactly one owned boot disk at virtio:0")
+    return disks[0]
+
+
+def prepare_os(uuid, name, ssh_key, make_user_data):
+    server = wait_stopped(uuid, stop=True)
+    boot_disk = boot_storage(server, name)
+    upcloud("PUT", "server/" + uuid + "/firewall_rule",
+            {"firewall_rules": {"firewall_rule": FIREWALL_RULES}})
+    verify_firewall(uuid)
+    # UpCloud documents up to two minutes for provider firewall propagation.
+    time.sleep(120)
+    verify_firewall(uuid)
+    upcloud("POST", "server/" + uuid + "/rebuild", {"server_rebuild": {
+        "clone_source": TEMPLATE, "detach_disk": boot_disk, "delete_detached_disk": "yes",
+        "storage_title": name + "-boot", "password_delivery": "none",
+        "login_user": {"username": "root", "create_password": "no",
+                       "ssh_keys": {"ssh_key": [ssh_key]}},
+        "user_data": make_user_data(),
+    }})
+    server = wait_stopped(uuid)
+    rebuilt = boot_storage(server, name)
+    size = int(upcloud("GET", "storage/" + rebuilt)["storage"]["size"])
+    if size > 50:
+        raise RuntimeError("Refusing to shrink an unexpectedly large rebuilt boot disk")
+    changes = {"labels": [{"key": "tm-run", "value": name}]}
+    if size < 50:
+        changes.update(size=50, filesystem_resize="yes")
+    upcloud("PUT", "storage/" + rebuilt, {"storage": changes})
+    for _ in range(60):
+        disk = upcloud("GET", "storage/" + rebuilt)["storage"]
+        if disk["state"] == "online" and int(disk["size"]) == 50:
+            break
+        time.sleep(10)
+    else:
+        raise RuntimeError("Rebuilt boot storage did not become ready")
+    rules = verify_firewall(uuid)
+    report = os.environ.get("FIREWALL_REPORT")
+    if report:
+        with open(report, "w", encoding="utf-8") as output:
+            json.dump({"server": uuid, "checked_at": int(time.time()),
+                       "firewall": "on", "rules": rules, "before_os_start": True}, output, indent=2)
+    upcloud("POST", "server/" + uuid + "/start")
+
+
 def provision(run, attempt):
     name = identity(run, attempt)
     label = "upcloud-" + secrets.token_hex(16)
-    runner_token = github("POST", f"repos/{REPO}/actions/runners/registration-token")["token"]
     downloads = github("GET", f"repos/{REPO}/actions/runners/downloads")
     download = next(item for item in downloads if item["os"] == "linux" and item["architecture"] == "x64")
     if not re.fullmatch(r"[0-9a-f]{64}", download["sha256_checksum"]):
@@ -133,19 +228,23 @@ def provision(run, attempt):
 
     request = {"server": {
         "zone": ZONE, "title": name, "hostname": name + ".local",
-        "plan": PLAN, "metadata": "yes", "simple_backup": "no",
+        "plan": PLAN, "metadata": "yes", "simple_backup": "no", "firewall": "on",
+        "boot_order": "disk", "remote_access_enabled": "no",
         "labels": {"label": [{"key": "tm-run", "value": name}]},
-        "login_user": {"username": "root", "ssh_keys": {"ssh_key": [ssh_key]}},
-        "storage_devices": {"storage_device": [disk("clone", "-boot", 50, "virtio:0"),
+        "password_delivery": "none",
+        "login_user": {"username": "root", "create_password": "no", "ssh_keys": {"ssh_key": [ssh_key]}},
+        "storage_devices": {"storage_device": [disk("create", "-boot", 50, "virtio:0"),
                                                 disk("create", "-data", 100, "virtio:1")]},
         "networking": {"interfaces": {"interface": [
-            {"type": kind, "ip_addresses": {"ip_address": [{"family": "IPv4"}]}}
+            {"type": kind, "bootable": "no", "ip_addresses": {"ip_address": [{"family": "IPv4"}]}}
             for kind in ("public", "utility")]}},
-        "user_data": bootstrap(name, label, runner_token, download),
     }}
     # Never retry this non-idempotent request; cleanup recovers by its unique label.
     server = upcloud("POST", "server", request)["server"]
     print(f"Created server {server['uuid']} for {name}", flush=True)
+    prepare_os(server["uuid"], name, ssh_key, lambda: bootstrap(
+        name, label, github("POST", f"repos/{REPO}/actions/runners/registration-token")["token"], download,
+    ))
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"label={label}\n")
     deadline = time.monotonic() + 25 * 60
@@ -158,6 +257,11 @@ def provision(run, attempt):
 
 
 def labeled(kind, name):
+    if kind == "storage/private":
+        # A rebuild can create its new disk before we can add the ownership label.
+        return [disk for disk in upcloud("GET", kind)["storages"]["storage"]
+                if disk["title"] in (name + "-boot", name + "-data")
+                or {"key": "tm-run", "value": name} in disk.get("labels", [])]
     path = kind + "?" + urllib.parse.urlencode({"label": "tm-run=" + name})
     result = upcloud("GET", path)
     return result["servers"]["server"] if kind == "server" else result["storages"]["storage"]
@@ -223,9 +327,10 @@ def cleanup(name):
 
 def reaper():
     servers = upcloud("GET", "server?label=tm-run")["servers"]["server"]
-    disks = upcloud("GET", "storage/private?label=tm-run")["storages"]["storage"]
+    disks = upcloud("GET", "storage/private")["storages"]["storage"]
     names = {x["title"] for x in servers}
-    names.update(x["title"].removesuffix("-boot").removesuffix("-data") for x in disks)
+    names.update(x["title"].removesuffix("-boot").removesuffix("-data")
+                 for x in disks if x["title"].startswith(PREFIX))
     names.update(x["name"] for x in runners() if x["name"].startswith(PREFIX))
     failures = []
     for name in sorted(names):

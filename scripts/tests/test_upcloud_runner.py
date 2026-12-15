@@ -37,6 +37,7 @@ class UpcloudRunnerTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": output}), \
                  mock.patch.object(runner, "github", side_effect=github), \
                  mock.patch.object(runner, "upcloud", side_effect=upcloud), \
+                 mock.patch.object(runner, "prepare_os") as prepare, \
                  mock.patch.object(runner.subprocess, "run", side_effect=keygen), \
                  mock.patch.object(runner, "runners", return_value=[
                      {"name": runner.identity("42", "1"), "status": "online"}
@@ -48,11 +49,106 @@ class UpcloudRunnerTests(unittest.TestCase):
         server = requests[0][2]["server"]
         self.assertEqual(server["plan"], "STARTER-4xCPU-16GB")
         self.assertEqual(server["simple_backup"], "no")
+        self.assertEqual(server["firewall"], "on")
+        self.assertEqual(server["boot_order"], "disk")
+        self.assertEqual(server["remote_access_enabled"], "no")
+        self.assertTrue(all(nic["bootable"] == "no" for nic in server["networking"]["interfaces"]["interface"]))
         disks = server["storage_devices"]["storage_device"]
         self.assertEqual([(d["size"], d["address"]) for d in disks], [(50, "virtio:0"), (100, "virtio:1")])
-        self.assertIn("--no-default-labels --ephemeral", server["user_data"])
-        self.assertIn(label, server["user_data"])
-        self.assertNotIn("UPCLOUD_API_TOKEN", server["user_data"])
+        self.assertTrue(all(d["action"] == "create" and "storage" not in d for d in disks))
+        self.assertNotIn("user_data", server)
+        prepare.assert_called_once()
+
+    def test_prepare_os_checks_firewall_before_rebuild_and_start(self):
+        name = runner.identity("42", "1")
+        events = []
+        rebuilt = False
+
+        def api(method, path, body=None, **kwargs):
+            nonlocal rebuilt
+            events.append((method, path, body))
+            if path == "server/vm":
+                return {"server": {"state": "stopped", "firewall": "on", "storage_devices": {
+                    "storage_device": [{"address": "virtio:0", "storage_title": name + "-boot",
+                                        "storage": "new-boot" if rebuilt else "blank-boot"}]}}}
+            if method == "GET" and path.endswith("/firewall_rule"):
+                return {"firewall_rules": {"firewall_rule": runner.FIREWALL_RULES}}
+            if method == "POST" and path.endswith("/rebuild"):
+                rebuilt = True
+            if method == "GET" and path == "storage/new-boot":
+                return {"storage": {"state": "online", "size": 50 if any(
+                    e[:2] == ("PUT", "storage/new-boot") for e in events) else 25}}
+            return {}
+
+        with mock.patch.object(runner, "upcloud", side_effect=api), \
+             mock.patch.object(runner.time, "sleep", side_effect=lambda n: events.append(("sleep", n))):
+            runner.prepare_os("vm", name, "ssh-ed25519 test", lambda: "bootstrap")
+        rebuild_index = next(i for i, e in enumerate(events) if e[:2] == ("POST", "server/vm/rebuild"))
+        start_index = next(i for i, e in enumerate(events) if e[:2] == ("POST", "server/vm/start"))
+        self.assertIn(("sleep", 120), events[:rebuild_index])
+        self.assertEqual(sum(e[:2] == ("GET", "server/vm/firewall_rule") for e in events[:rebuild_index]), 2)
+        self.assertIn(("GET", "server/vm/firewall_rule", None), events[rebuild_index:start_index])
+        self.assertEqual(events[rebuild_index][2]["server_rebuild"]["detach_disk"], "blank-boot")
+        resize = next(e[2]["storage"] for e in events if e[:2] == ("PUT", "storage/new-boot"))
+        self.assertEqual(resize["size"], 50)
+        self.assertEqual(resize["filesystem_resize"], "yes")
+        self.assertEqual(events[-1][:2], ("POST", "server/vm/start"))
+
+    def test_later_firewall_changes_prevent_os_start(self):
+        name = runner.identity("42", "1")
+        for failing_check in (2, 3):
+            events = []
+            def api(method, path, body=None, **kwargs):
+                events.append((method, path, body))
+                if path == "server/vm":
+                    return {"server": {"state": "stopped", "firewall": "on", "storage_devices": {
+                        "storage_device": [{"address": "virtio:0", "storage_title": name + "-boot",
+                                            "storage": "boot"}]}}}
+                if method == "GET" and path.endswith("/firewall_rule"):
+                    count = sum(e[:2] == ("GET", path) for e in events)
+                    return {"firewall_rules": {"firewall_rule":
+                            [] if count == failing_check else runner.FIREWALL_RULES}}
+                if method == "GET" and path == "storage/boot":
+                    return {"storage": {"state": "online", "size": 50}}
+                return {}
+            with self.subTest(failing_check=failing_check), \
+                 mock.patch.object(runner, "upcloud", side_effect=api), \
+                 mock.patch.object(runner.time, "sleep"):
+                with self.assertRaisesRegex(RuntimeError, "firewall rules"):
+                    runner.prepare_os("vm", name, "ssh-key", lambda: "bootstrap")
+            self.assertFalse(any(e[:2] == ("POST", "server/vm/start") for e in events))
+            for event in events:
+                if event[:2] == ("PUT", "storage/boot"):
+                    self.assertNotIn("size", event[2]["storage"])
+
+    def test_firewall_mismatch_prevents_rebuild_or_start(self):
+        for rules in ([], [{"direction": "in", "action": "accept"}],
+                      runner.FIREWALL_RULES[:-1]):
+            with self.subTest(rules=rules), \
+                 mock.patch.object(runner, "wait_stopped", return_value={"storage_devices": {
+                     "storage_device": [{"address": "virtio:0", "storage_title": runner.identity("42", "1") + "-boot",
+                                         "storage": "blank-boot"}]}}), \
+                 mock.patch.object(runner, "upcloud", side_effect=[
+                     {}, {"server": {"state": "stopped", "firewall": "on"}},
+                     {"firewall_rules": {"firewall_rule": rules}},
+                 ]) as api:
+                with self.assertRaisesRegex(RuntimeError, "firewall rules"):
+                    runner.prepare_os("vm", runner.identity("42", "1"), "ssh-key", lambda: "bootstrap")
+                self.assertFalse(any(c.args[0] == "POST" for c in api.call_args_list))
+
+    def test_firewall_must_remain_enabled_and_stopped(self):
+        for state, enabled in (("started", "on"), ("stopped", "off")):
+            with mock.patch.object(runner, "upcloud", return_value={
+                "server": {"state": state, "firewall": enabled}
+            }):
+                with self.assertRaisesRegex(RuntimeError, "Refusing OS boot"):
+                    runner.verify_firewall("vm")
+
+    def test_unlabeled_rebuild_storage_is_recoverable_by_exact_title(self):
+        name = runner.identity("42", "1")
+        disks = [{"title": name + "-boot", "uuid": "rebuilt"}, {"title": "other", "uuid": "keep"}]
+        with mock.patch.object(runner, "upcloud", return_value={"storages": {"storage": disks}}):
+            self.assertEqual(runner.labeled("storage/private", name), [disks[0]])
 
     def test_cleanup_deletes_server_disks_and_only_matching_runner(self):
         name = runner.identity("42", "1")
@@ -65,7 +161,7 @@ class UpcloudRunnerTests(unittest.TestCase):
             if path == "server/vm":
                 return {"server": {"state": "stopped", "storage_devices": {
                     "storage_device": [{"storage_title": name + "-data"}]}}}
-            if path.startswith("storage/private?"):
+            if path == "storage/private":
                 return {"storages": {"storage": []}}
             return {}
 

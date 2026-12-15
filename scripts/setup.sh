@@ -35,6 +35,9 @@ log_info "  Expected image: $EXPECTED_IMAGE"
 # Start Docker containers
 log_info "Starting Docker containers..."
 cd "$ROOT_DIR/docker"
+if [[ "${REQUIRE_LOOPBACK_PORTS:-false}" == "true" ]]; then
+    docker compose config --format json | python3 "$SCRIPT_DIR/check-runner-network.py" "$(docker version --format '{{.Server.Version}}')"
+fi
 docker compose up -d
 
 # Verify the correct image is running

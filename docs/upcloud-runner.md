@@ -23,7 +23,9 @@ the plan allowance and the VM are billable.
 
    Paste it into the CLI's interactive prompt. It must allow API operations
    from GitHub-hosted runners, including listing, creating, stopping and
-   deleting servers and storage. IP-restricted tokens must allow those runners'
+   deleting servers and storage, rebuilding the stopped server, resizing and
+   labeling its rebuilt boot disk, and managing its firewall rules.
+   IP-restricted tokens must allow those runners'
    changing IP addresses. Keep the token valid for cleanup and recovery.
 3. Create a separate, repository-restricted fine-grained GitHub PAT with
    **Administration: read and write** and **Actions: read**. Store it via the
@@ -53,7 +55,17 @@ enabling this workflow.
 
 ## Start and inspect
 
-From PowerShell, replace the example image tag with the image to test:
+Run the separate, short **smoke dispatch first** after configuring secrets.
+It provisions the same VM and disks and uses the same firewall, isolation,
+artifact and cleanup lifecycle, but requires exactly **100** successful outer
+iterations at concurrency 50. Its scenario timeout is 15 minutes; its test job
+limit is 60 minutes. Setup still takes time and is billable.
+
+```powershell
+gh workflow run upcloud-smoke.yml --repo sagdelen/temporal-mongodb-tests --ref main -f temporal_version=1.30.0-mongo.148
+```
+
+After inspecting smoke results and cleanup, start the **10k dispatch**:
 
 ```powershell
 gh workflow run upcloud-10k.yml --repo sagdelen/temporal-mongodb-tests --ref main -f temporal_version=1.30.0-mongo.148
@@ -65,12 +77,55 @@ Use the Actions page or `gh run list --repo sagdelen/temporal-mongodb-tests
 an 18-hour hard timeout; the self-hosted job is capped at 20 hours. No claim is
 made that this workload will finish within either limit. The current upstream
 omes revision is recorded in the artifact; it is not pinned.
+The 10k dispatch does not expose a count or smoke input: a smoke result cannot
+satisfy its 10,000-iteration success gate.
 
 The `upcloud-10k-<run-id>-<attempt>` artifact contains the omes result and log,
-container logs, disk usage, summary when available, and omes revision. It is
-retained for seven days. The result is successful only when omes reports 10,000
-started and succeeded iterations and zero failed iterations. Artifacts are
+container logs, disk usage, summary when available, and omes revision. During
+the load, `resource-usage.log` samples container CPU/memory, host CPU (`vmstat`),
+host memory (`free`), filesystem usage (`df`), and disk I/O counters
+(`/proc/diskstats`) every 60 seconds. Sampling failures are recorded in that
+log. Artifacts are retained for seven days. The result is successful only when
+omes reports 10,000 started and succeeded iterations and zero failed iterations. Artifacts are
 best-effort: a VM crash or forced cancellation can prevent upload.
+Smoke artifacts are named `upcloud-smoke-100-<run-id>-<attempt>` and require
+100 started and succeeded iterations, with zero failures.
+
+## Network isolation before the workload
+
+The UpCloud API auto-starts new servers and has no inline public firewall rule
+field or stopped-create option. Simply enabling `firewall` at creation does not
+prove that its initial rules deny incoming traffic. To avoid a guest-service
+exposure window, provisioning initially creates **blank boot storage with no
+OS or user data**, enables the provider firewall, and disables network boot
+and VNC. The empty machine is stopped before an OS is installed.
+
+While stopped, provisioning replaces the Public & Utility firewall policy and
+checks it through the API. Only DHCP replies and DNS/NTP UDP replies to high
+client ports are accepted inbound; all other inbound IPv4/IPv6 traffic,
+including SSH, MongoDB and Temporal TCP ports, is dropped. Outbound traffic and
+the provider's automatic return traffic for outbound TCP remain available.
+There are no private SDN interfaces. After the documented two-minute firewall
+propagation interval, provisioning verifies the policy again, rebuilds the
+stopped VM from Ubuntu, verifies the firewall a final time, and only then
+starts the OS. Any missing, disabled or mismatched policy blocks that start.
+The new boot volume is resized back to 50 GiB before boot. Rebuild failures
+and any new unlabeled boot volume are included in resource recovery.
+
+`upcloud-firewall-<run-id>-<attempt>` records the last pre-OS-start API policy
+readback. This is control-plane evidence, **not an external packet-filter
+test**. No live UpCloud deployment was performed during implementation; the
+first smoke run must confirm actual deployment and outbound connectivity.
+
+As an independent defense, these workflows set `HOST_BIND_ADDRESS=127.0.0.1`
+and validate the rendered Compose configuration **before starting containers**.
+All published ports must bind loopback, and Docker must be version 28 or newer
+with normal NAT bridge networking. Older Docker versions had a documented
+same-L2 loopback publishing exposure and are rejected. This does not rely on
+UFW or Docker-bypassed host INPUT rules. Other local and existing CI modes
+retain their default `0.0.0.0` bindings. Containers communicate internally on
+the bridge network; the load generator uses localhost. See Docker's
+[port-publishing documentation](https://docs.docker.com/engine/network/port-publishing/).
 
 ## Cleanup and recovery
 
@@ -98,5 +153,6 @@ settings. Don't delete unrelated resources. Restore valid credentials before
 retrying recovery. No VM is created by the reaper.
 
 References: [UpCloud server API](https://developers.upcloud.com/1.3/8-servers/),
+[UpCloud firewall API](https://developers.upcloud.com/1.3/11-firewall/),
 [UpCloud server plans](https://upcloud.com/docs/products/cloud-servers/configurations/),
 and [GitHub runner API](https://docs.github.com/en/rest/actions/self-hosted-runners).

@@ -1,8 +1,24 @@
 name: UpCloud single-instance 10k
 
-run-name: UpCloud 10k - ${{ inputs.temporal_version }}
+run-name: UpCloud ${{ inputs.smoke && 'smoke 100' || '10k' }} - ${{ inputs.temporal_version }}
 
 on:
+  workflow_call:
+    inputs:
+      temporal_version:
+        required: true
+        type: string
+      mongodb_version:
+        default: "7.0.28"
+        type: string
+      smoke:
+        default: false
+        type: boolean
+    secrets:
+      UPCLOUD_API_TOKEN:
+        required: true
+      RUNNER_ADMIN_TOKEN:
+        required: true
   workflow_dispatch:
     inputs:
       temporal_version:
@@ -22,7 +38,7 @@ jobs:
   provision:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     outputs:
       label: ${{ steps.runner.outputs.label }}
     steps:
@@ -34,19 +50,30 @@ jobs:
         env:
           UPCLOUD_API_TOKEN: ${{ secrets.UPCLOUD_API_TOKEN }}
           GH_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
+          FIREWALL_REPORT: ${{ runner.temp }}/upcloud-firewall.json
         run: python3 scripts/upcloud-runner.py provision
+      - name: Upload pre-boot firewall verification
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upcloud-firewall-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/upcloud-firewall.json
+          if-no-files-found: warn
+          retention-days: 7
 
   test:
     needs: provision
     runs-on: ${{ needs.provision.outputs.label }}
-    timeout-minutes: 1200
+    timeout-minutes: ${{ inputs.smoke && 60 || 1200 }}
     env:
       TEMPORAL_IMAGE_TAG: ${{ inputs.temporal_version }}
       MONGODB_VERSION: ${{ inputs.mongodb_version }}
       NAMESPACE: temporal-mongodb
       TEMPORAL_ADDRESS: localhost:7233
-      FIXED_RESULTS_DIR: /tmp/temporal-fixed10k
-      LOAD_TEST_SUMMARY: /tmp/temporal-fixed10k/summary.md
+      FIXED_RESULTS_DIR: /tmp/temporal-${{ inputs.smoke && 'fixed100' || 'fixed10k' }}
+      LOAD_TEST_SUMMARY: /tmp/temporal-${{ inputs.smoke && 'fixed100' || 'fixed10k' }}/summary.md
+      HOST_BIND_ADDRESS: "127.0.0.1"
+      REQUIRE_LOOPBACK_PORTS: "true"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,10 +88,12 @@ jobs:
           ./scripts/setup.sh
           test "$(docker inspect --format '{{.Config.Image}}' temporal-mongodb-db)" = "mongo:$MONGODB_VERSION"
       - name: Run fixed workload
-        timeout-minutes: 1100
+        timeout-minutes: ${{ inputs.smoke && 40 || 1100 }}
+        env:
+          LOAD_MODE: ${{ inputs.smoke && 'fixed100' || 'fixed10k' }}
         run: |
           set -o pipefail
-          ./scripts/run-load.sh fixed10k 2>&1 | tee "$FIXED_RESULTS_DIR/omes.log"
+          ./scripts/run-load.sh "$LOAD_MODE" 2>&1 | tee "$FIXED_RESULTS_DIR/omes.log"
       - name: Collect diagnostics
         if: always()
         run: |
@@ -78,8 +107,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: upcloud-10k-${{ github.run_id }}-${{ github.run_attempt }}
-          path: /tmp/temporal-fixed10k/
+          name: upcloud-${{ inputs.smoke && 'smoke-100' || '10k' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.FIXED_RESULTS_DIR }}/
           if-no-files-found: warn
           retention-days: 7
       - name: Stop containers

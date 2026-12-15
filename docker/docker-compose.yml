@@ -4,7 +4,7 @@ services:
     image: mongo:${MONGODB_VERSION:-7.0}
     container_name: temporal-mongodb-db
     ports:
-      - "27017:27017"
+      - "${HOST_BIND_ADDRESS:-0.0.0.0}:27017:27017"
     entrypoint:
       - "/bin/bash"
       - "/mongodb-entrypoint.sh"
@@ -39,10 +39,10 @@ services:
       mongodb:
         condition: service_healthy
     ports:
-      - "7233:7233"
-      - "7234:7234"
-      - "7235:7235"
-      - "7239:7239"
+      - "${HOST_BIND_ADDRESS:-0.0.0.0}:7233:7233"
+      - "${HOST_BIND_ADDRESS:-0.0.0.0}:7234:7234"
+      - "${HOST_BIND_ADDRESS:-0.0.0.0}:7235:7235"
+      - "${HOST_BIND_ADDRESS:-0.0.0.0}:7239:7239"
     environment:
       DB: mongodb
       MONGODB_SEEDS: mongodb:27017
@@ -70,7 +70,7 @@ services:
       temporal-server:
         condition: service_started
     ports:
-      - "8080:8080"
+      - "${HOST_BIND_ADDRESS:-0.0.0.0}:8080:8080"
     environment:
       TEMPORAL_ADDRESS: temporal-server:7233
     networks:
