@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import os
 from pathlib import Path
@@ -68,7 +69,8 @@ class UpcloudRunnerTests(unittest.TestCase):
             nonlocal rebuilt
             events.append((method, path, body))
             if path == "server/vm":
-                return {"server": {"state": "stopped", "firewall": "on", "storage_devices": {
+                started = any(e[:2] == ("POST", "server/vm/start") for e in events)
+                return {"server": {"state": "started" if started else "stopped", "firewall": "on", "storage_devices": {
                     "storage_device": [{"address": "virtio:0", "storage_title": name + "-boot",
                                         "storage": "new-boot" if rebuilt else "blank-boot"}]}}}
             if method == "GET" and path.endswith("/firewall_rule"):
@@ -92,7 +94,86 @@ class UpcloudRunnerTests(unittest.TestCase):
         resize = next(e[2]["storage"] for e in events if e[:2] == ("PUT", "storage/new-boot"))
         self.assertEqual(resize["size"], 50)
         self.assertEqual(resize["filesystem_resize"], "yes")
-        self.assertEqual(events[-1][:2], ("POST", "server/vm/start"))
+        self.assertEqual(events[start_index][2], {"server": {"start_type": "async"}})
+        self.assertEqual(events[-1][:2], ("GET", "server/vm"))
+
+    def test_timed_out_async_start_is_reconciled_without_reposting(self):
+        with mock.patch.object(runner, "upcloud", side_effect=[
+            TimeoutError("read timed out"), {"server": {"state": "maintenance"}},
+            {"server": {"state": "started"}},
+        ]) as api, mock.patch.object(runner.time, "sleep"):
+            runner.start_server("vm")
+        self.assertEqual([c.args[:2] for c in api.call_args_list],
+                         [("POST", "server/vm/start"), ("GET", "server/vm"), ("GET", "server/vm")])
+
+    def test_unconfirmed_start_is_never_reposted(self):
+        with mock.patch.object(runner, "upcloud", side_effect=[
+            TimeoutError("read timed out"), *[{"server": {"state": "stopped"}}] * 36,
+        ]) as api, mock.patch.object(runner.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "start was not resent"):
+                runner.start_server("vm")
+        self.assertEqual(sum(call.args[0] == "POST" for call in api.call_args_list), 1)
+
+    def test_uncertain_create_recovers_exact_retained_name_without_reposting(self):
+        name = runner.identity("42", "1", retain=True)
+        server = {"uuid": "vm", "title": name}
+        with mock.patch.object(runner, "upcloud", side_effect=TimeoutError) as api, \
+             mock.patch.object(runner, "labeled", side_effect=[[], [server]]) as listing, \
+             mock.patch.object(runner.time, "sleep"):
+            self.assertEqual(runner.create_server({}, name), server)
+        self.assertEqual(api.call_count, 1)
+        self.assertEqual(listing.call_args_list, [mock.call("server", name)] * 2)
+
+    def test_retention_marks_every_resource_before_create_can_fail(self):
+        name = runner.identity("42", "1", retain=True)
+        download = {"os": "linux", "architecture": "x64", "sha256_checksum": "a" * 64,
+                    "download_url": "https://github.com/actions/runner/releases/download/v1/runner.tar.gz"}
+
+        def keygen(command, **kwargs):
+            Path(command[-1] + ".pub").write_text("ssh-ed25519 test", encoding="utf-8")
+
+        with mock.patch.object(runner, "github", return_value=[download]), \
+             mock.patch.object(runner.subprocess, "run", side_effect=keygen), \
+             mock.patch.object(runner, "create_server", side_effect=RuntimeError("create failed")) as create:
+            with self.assertRaisesRegex(RuntimeError, "create failed"):
+                runner.provision("42", "1", retain=True)
+        request, lookup_name = create.call_args.args
+        server = request["server"]
+        self.assertEqual(server["title"], lookup_name)
+        self.assertEqual(server["labels"]["label"], [{"key": "tm-run", "value": name}])
+        self.assertEqual([(disk["title"], disk["labels"]) for disk in server["storage_devices"]["storage_device"]],
+                         [(name + suffix, [{"key": "tm-run", "value": name}]) for suffix in ("-boot", "-data")])
+
+    def test_diagnostic_access_only_accepts_one_public_source_and_key(self):
+        key = "ssh-ed25519 " + base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + bytes(32)).decode()
+        configured_key, rules = runner.diagnostic_access(True, key + " operator", "1.1.1.1")
+        self.assertEqual(configured_key, key)
+        self.assertEqual(rules[-2], {"direction": "in", "action": "accept", "family": "IPv4", "protocol": "tcp",
+                                     "source_address_start": "1.1.1.1", "source_address_end": "1.1.1.1",
+                                     "destination_port_start": "22", "destination_port_end": "22"})
+        self.assertEqual(rules[-1], {"direction": "in", "action": "drop"})
+        for retain, supplied_key, source in (
+            (False, key, "1.1.1.1"), (True, key, "0.0.0.0/0"), (True, key, "192.168.1.5"),
+            (True, key, ""), (True, "ssh-ed25519 bad", "1.1.1.1"),
+        ):
+            with self.subTest(retain=retain, source=source), self.assertRaises(ValueError):
+                runner.diagnostic_access(retain, supplied_key, source)
+
+    def test_all_automatic_cleanup_preserves_retained_partial_resources(self):
+        name = runner.identity("42", "2", retain=True)
+        with mock.patch.object(runner, "upcloud") as api:
+            with self.assertRaisesRegex(ValueError, "explicitly retained"):
+                runner.cleanup(name)
+            api.assert_not_called()
+        with mock.patch.object(runner, "upcloud", side_effect=[
+            {"servers": {"server": []}},
+            {"storages": {"storage": [{"title": name + "-boot"}]}},
+        ]), mock.patch.object(runner, "github") as github, \
+             mock.patch.object(runner, "runners", return_value=[]), \
+             mock.patch.object(runner, "cleanup") as cleanup:
+            runner.reaper()
+            github.assert_not_called()
+            cleanup.assert_not_called()
 
     def test_later_firewall_changes_prevent_os_start(self):
         name = runner.identity("42", "1")

@@ -14,11 +14,18 @@ on:
       smoke:
         default: false
         type: boolean
+      cleanup:
+        default: true
+        type: boolean
+      diagnostic_ssh_key:
+        type: string
     secrets:
       UPCLOUD_API_TOKEN:
         required: true
       RUNNER_ADMIN_TOKEN:
         required: true
+      UPCLOUD_DIAGNOSTIC_SOURCE:
+        required: false
   workflow_dispatch:
     inputs:
       temporal_version:
@@ -29,6 +36,13 @@ on:
         description: "MongoDB image tag"
         required: true
         default: "7.0.28"
+        type: string
+      cleanup:
+        description: "Delete VM and disks automatically (off retains billable resources)"
+        default: true
+        type: boolean
+      diagnostic_ssh_key:
+        description: "Optional Ed25519 public key for a retained VM (requires source secret)"
         type: string
 
 permissions:
@@ -51,6 +65,9 @@ jobs:
           UPCLOUD_API_TOKEN: ${{ secrets.UPCLOUD_API_TOKEN }}
           GH_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
           FIREWALL_REPORT: ${{ runner.temp }}/upcloud-firewall.json
+          RETAIN_RESOURCES: ${{ !inputs.cleanup }}
+          DIAGNOSTIC_SSH_KEY: ${{ inputs.diagnostic_ssh_key }}
+          DIAGNOSTIC_SOURCE: ${{ secrets.UPCLOUD_DIAGNOSTIC_SOURCE }}
         run: python3 scripts/upcloud-runner.py provision
       - name: Upload pre-boot firewall verification
         if: always()
@@ -116,7 +133,7 @@ jobs:
         run: docker compose -f docker/docker-compose.yml down -v
 
   cleanup:
-    if: always() && github.ref == 'refs/heads/main'
+    if: always() && github.ref == 'refs/heads/main' && inputs.cleanup
     needs: [provision, test]
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -101,8 +101,8 @@ OS or user data**, enables the provider firewall, and disables network boot
 and VNC. The empty machine is stopped before an OS is installed.
 
 While stopped, provisioning replaces the Public & Utility firewall policy and
-checks it through the API. Only DHCP replies and DNS/NTP UDP replies to high
-client ports are accepted inbound; all other inbound IPv4/IPv6 traffic,
+checks it through the API. By default, only DHCP replies and DNS/NTP UDP replies
+to high client ports are accepted inbound; all other inbound IPv4/IPv6 traffic,
 including SSH, MongoDB and Temporal TCP ports, is dropped. Outbound traffic and
 the provider's automatic return traffic for outbound TCP remain available.
 There are no private SDN interfaces. After the documented two-minute firewall
@@ -114,8 +114,9 @@ and any new unlabeled boot volume are included in resource recovery.
 
 `upcloud-firewall-<run-id>-<attempt>` records the last pre-OS-start API policy
 readback. This is control-plane evidence, **not an external packet-filter
-test**. No live UpCloud deployment was performed during implementation; the
-first smoke run must confirm actual deployment and outbound connectivity.
+test**. The starter requests asynchronous boot and reads server state rather
+than treating a request timeout as proof of failure or submitting another
+start. An uncertain create is looked up by its exact ownership label, not retried.
 
 As an independent defense, these workflows set `HOST_BIND_ADDRESS=127.0.0.1`
 and validate the rendered Compose configuration **before starting containers**.
@@ -151,6 +152,40 @@ after a failed create request: delete the exact
 `-data` disks if they remain, and remove its runner in repository Actions
 settings. Don't delete unrelated resources. Restore valid credentials before
 retrying recovery. No VM is created by the reaper.
+
+### Retain a run for diagnosis
+
+Both dispatches default to `cleanup=true`. Set `cleanup=false` only when
+you intend to pay for the retained infrastructure. The VM, boot disk and data
+disk are named `temporal-mongodb-upcloud-<run-id>-<attempt>-retained` (disks
+append `-boot` or `-data`). The marker is assigned **at creation** so both
+cleanup paths leave the exact attempt alone even after a timeout, before
+runner registration, or while an unlabeled replacement disk is being rebuilt.
+**Billing can continue even after the job ends or the VM stops.** When ready,
+manually delete that server and its disks in UpCloud, and remove any remaining
+runner registration in GitHub; the orphan reaper intentionally won't do it.
+
+Optional diagnostic SSH accepts a dedicated Ed25519 **public** key and one
+public IPv4 source address. Store the operator's IPv4 address (not a CIDR) in
+`UPCLOUD_DIAGNOSTIC_SOURCE` with `gh secret set`. Pass only the public key in
+`diagnostic_ssh_key`; keep the private key local. For example, from PowerShell:
+
+```powershell
+gh secret set UPCLOUD_DIAGNOSTIC_SOURCE --repo sagdelen/temporal-mongodb-tests
+$publicKey = (Get-Content "$HOME\.ssh\upcloud-diagnostics.pub" -Raw).Trim()
+gh workflow run upcloud-10k.yml --repo sagdelen/temporal-mongodb-tests --ref main -f temporal_version=1.30.0-mongo.148 -f cleanup=false -f "diagnostic_ssh_key=$publicKey"
+```
+
+Only that IPv4 address can reach TCP 22; the provider rule is set before boot
+and its source address is redacted in the public firewall report. The provision
+log prints the VM address; connect with `ssh -i "$HOME\.ssh\upcloud-diagnostics"
+diagnostics@<vm-ip>` after the guest reaches bootstrap. The diagnostic account
+has `sudo` access but no password or SSH forwarding. Use the dedicated key
+only for this VM, verify the host fingerprint when an independent record is
+available, and don't forward an SSH agent. No provider or GitHub admin
+credentials are installed on the VM. If boot fails before SSH setup, inspect
+the retained resources and server state in the UpCloud panel; don't widen the
+firewall to troubleshoot. Without a diagnostic key, inbound SSH remains closed.
 
 References: [UpCloud server API](https://developers.upcloud.com/1.3/8-servers/),
 [UpCloud firewall API](https://developers.upcloud.com/1.3/11-firewall/),

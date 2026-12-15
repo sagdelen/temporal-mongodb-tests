@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Provision and recover the dedicated, disposable UpCloud Actions runner."""
 
+import base64
+import binascii
 import calendar
+import http.client
+import ipaddress
 import json
 import os
 import re
@@ -17,6 +21,7 @@ import urllib.request
 
 REPO = "sagdelen/temporal-mongodb-tests"
 PREFIX = "temporal-mongodb-upcloud-"
+ATTEMPT_NAME = re.compile(PREFIX + r"([1-9][0-9]*)-([1-9][0-9]*)(-retained)?")
 PLAN = "STARTER-4xCPU-16GB"
 TEMPLATE = "01000000-0000-4000-8000-000030240200"
 ZONE = "fi-hel1"
@@ -42,7 +47,7 @@ class UpcloudError(RuntimeError):
         self.status = status
 
 
-def upcloud(method, path, body=None, missing_ok=False):
+def upcloud(method, path, body=None, missing_ok=False, timeout=60):
     token = os.environ.get("UPCLOUD_API_TOKEN")
     if not token:
         raise RuntimeError("UPCLOUD_API_TOKEN is not set")
@@ -54,7 +59,7 @@ def upcloud(method, path, body=None, missing_ok=False):
         headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             result = response.read()
             return json.loads(result) if result else {}
     except urllib.error.HTTPError as error:
@@ -83,19 +88,60 @@ def runners():
     return [runner for page in json.loads(result.stdout) for runner in page["runners"]]
 
 
-def identity(run, attempt):
+def identity(run, attempt, retain=False):
     if not re.fullmatch(r"[1-9][0-9]*", run) or not re.fullmatch(r"[1-9][0-9]*", attempt):
         raise ValueError("Invalid run ID or attempt")
-    return f"{PREFIX}{run}-{attempt}"
+    return f"{PREFIX}{run}-{attempt}" + ("-retained" if retain else "")
 
 
-def bootstrap(name, label, registration, download):
+def diagnostic_access(retain, key, source):
+    if not key:
+        return "", FIREWALL_RULES
+    if not retain:
+        raise ValueError("Diagnostic SSH requires cleanup off")
+    fields = key.split()
+    try:
+        blob = base64.b64decode(fields[1], validate=True) if len(fields) >= 2 else b""
+    except binascii.Error:
+        blob = b""
+    if (not fields or fields[0] != "ssh-ed25519" or len(blob) != 51
+            or not blob.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")):
+        raise ValueError("Diagnostic SSH requires a valid Ed25519 public key")
+    try:
+        address = ipaddress.IPv4Address(source)
+    except ValueError:
+        raise ValueError("Set UPCLOUD_DIAGNOSTIC_SOURCE to one public IPv4 address") from None
+    if not address.is_global or address.is_multicast:
+        raise ValueError("Set UPCLOUD_DIAGNOSTIC_SOURCE to one public IPv4 address")
+    rule = {"direction": "in", "action": "accept", "family": "IPv4", "protocol": "tcp",
+            "source_address_start": str(address), "source_address_end": str(address),
+            "destination_port_start": "22", "destination_port_end": "22"}
+    return " ".join(fields[:2]), [*FIREWALL_RULES[:-1], rule, FIREWALL_RULES[-1]]
+
+
+def bootstrap(name, label, registration, download, diagnostic_key=""):
     values = [name, label, registration, download["download_url"], download["sha256_checksum"]]
     name, label, registration, url, checksum = map(shlex.quote, values)
+    diagnostics = ""
+    if diagnostic_key:
+        authorized_key = shlex.quote("restrict,pty " + diagnostic_key)
+        diagnostics = f"""useradd -m -s /bin/bash diagnostics
+install -d -m 0700 -o diagnostics -g diagnostics /home/diagnostics/.ssh
+install -m 0600 -o diagnostics -g diagnostics /dev/null /home/diagnostics/.ssh/authorized_keys
+echo {authorized_key} > /home/diagnostics/.ssh/authorized_keys
+printf '%s\\n' 'diagnostics ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/90-diagnostics
+chmod 0440 /etc/sudoers.d/90-diagnostics
+visudo -cf /etc/sudoers.d/90-diagnostics
+if ! command -v sshd >/dev/null; then
+    apt-get update
+    apt-get install -y openssh-server
+fi
+systemctl start ssh.socket || systemctl start ssh.service
+"""
     return f"""#!/bin/bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
+{diagnostics}apt-get update
 apt-get install -y docker.io docker-compose-v2 jq netcat-openbsd curl ca-certificates procps
 systemctl stop docker.socket docker.service
 for i in {{1..60}}; do [ -b /dev/vdb ] && break; sleep 2; done
@@ -140,7 +186,7 @@ def wait_stopped(uuid, stop=False):
     raise RuntimeError("Server did not reach the stopped state")
 
 
-def verify_firewall(uuid):
+def verify_firewall(uuid, expected_rules=FIREWALL_RULES):
     server = upcloud("GET", "server/" + uuid)["server"]
     if server["state"] != "stopped" or server.get("firewall") != "on":
         raise RuntimeError("Refusing OS boot: server must be stopped with the provider firewall enabled")
@@ -150,7 +196,7 @@ def verify_firewall(uuid):
          if key not in ("position", "comment") and value != ""}
         for rule in rules
     ]
-    if normalized != FIREWALL_RULES:
+    if normalized != expected_rules:
         raise RuntimeError("Refusing OS boot: provider firewall rules do not match the deny-in policy")
     return rules
 
@@ -163,15 +209,55 @@ def boot_storage(server, name):
     return disks[0]
 
 
-def prepare_os(uuid, name, ssh_key, make_user_data):
+def ambiguous_write(error):
+    if isinstance(error, UpcloudError):
+        return error.status in (408, 429) or 500 <= error.status < 600
+    return isinstance(error, (TimeoutError, ConnectionError, urllib.error.URLError, http.client.HTTPException))
+
+
+def start_server(uuid):
+    path = "server/" + uuid
+    try:
+        upcloud("POST", path + "/start", {"server": {"start_type": "async"}})
+    except (OSError, RuntimeError, http.client.HTTPException) as error:
+        if not ambiguous_write(error):
+            raise
+        print(f"Start outcome uncertain ({type(error).__name__}); observing server state without resending start",
+              file=sys.stderr, flush=True)
+    deadline = time.monotonic() + 180
+    for _ in range(36):
+        if time.monotonic() >= deadline:
+            break
+        try:
+            state = upcloud("GET", path, timeout=10)["server"]["state"]
+        except (OSError, RuntimeError, http.client.HTTPException) as error:
+            if not ambiguous_write(error):
+                raise
+            print(f"Server state temporarily unavailable ({type(error).__name__})", file=sys.stderr, flush=True)
+        else:
+            if state == "started":
+                return
+            if state not in ("stopped", "maintenance"):
+                raise RuntimeError(f"Server {uuid} entered unexpected state after start: {state}")
+        time.sleep(5)
+    raise RuntimeError(f"Server {uuid} did not reach started state; start was not resent")
+
+
+def prepare_os(uuid, name, ssh_key, make_user_data, expected_rules=FIREWALL_RULES):
     server = wait_stopped(uuid, stop=True)
     boot_disk = boot_storage(server, name)
+    if expected_rules != FIREWALL_RULES:
+        addresses = [ip["address"] for ip in server["ip_addresses"]["ip_address"]
+                     if ip["access"] == "public" and ip["family"] == "IPv4"]
+        if len(addresses) != 1:
+            raise RuntimeError("Expected one public IPv4 address for diagnostic SSH")
+        print(f"Diagnostic SSH endpoint (available after guest bootstrap): diagnostics@{addresses[0]}", flush=True)
     upcloud("PUT", "server/" + uuid + "/firewall_rule",
-            {"firewall_rules": {"firewall_rule": FIREWALL_RULES}})
-    verify_firewall(uuid)
+            {"firewall_rules": {"firewall_rule": expected_rules}})
+    verify_firewall(uuid, expected_rules)
     # UpCloud documents up to two minutes for provider firewall propagation.
     time.sleep(120)
-    verify_firewall(uuid)
+    verify_firewall(uuid, expected_rules)
     upcloud("POST", "server/" + uuid + "/rebuild", {"server_rebuild": {
         "clone_source": TEMPLATE, "detach_disk": boot_disk, "delete_detached_disk": "yes",
         "storage_title": name + "-boot", "password_delivery": "none",
@@ -195,17 +281,46 @@ def prepare_os(uuid, name, ssh_key, make_user_data):
         time.sleep(10)
     else:
         raise RuntimeError("Rebuilt boot storage did not become ready")
-    rules = verify_firewall(uuid)
+    rules = verify_firewall(uuid, expected_rules)
     report = os.environ.get("FIREWALL_REPORT")
     if report:
         with open(report, "w", encoding="utf-8") as output:
+            public_rules = [{key: "[redacted]" if key.startswith("source_address_") and value else value
+                             for key, value in rule.items()} for rule in rules]
             json.dump({"server": uuid, "checked_at": int(time.time()),
-                       "firewall": "on", "rules": rules, "before_os_start": True}, output, indent=2)
-    upcloud("POST", "server/" + uuid + "/start")
+                       "firewall": "on", "rules": public_rules, "before_os_start": True}, output, indent=2)
+    start_server(uuid)
 
 
-def provision(run, attempt):
-    name = identity(run, attempt)
+def create_server(request, name):
+    try:
+        return upcloud("POST", "server", request)["server"]
+    except (OSError, RuntimeError, http.client.HTTPException) as error:
+        if not ambiguous_write(error):
+            raise
+        print(f"Create outcome uncertain for {name} ({type(error).__name__}); looking up ownership without retry",
+              file=sys.stderr, flush=True)
+        for _ in range(12):
+            try:
+                matches = labeled("server", name)
+            except (OSError, RuntimeError, http.client.HTTPException) as read_error:
+                if not ambiguous_write(read_error):
+                    raise
+            else:
+                if len(matches) == 1 and matches[0]["title"] == name:
+                    return matches[0]
+                if matches:
+                    raise RuntimeError(f"Cannot identify a unique created server for {name}") from error
+            time.sleep(5)
+        raise RuntimeError(f"Create could not be confirmed; check UpCloud for {name} and its disks") from error
+
+
+def provision(run, attempt, retain=False, diagnostic_key="", diagnostic_source=""):
+    name = identity(run, attempt, retain)
+    if retain:
+        print(f"::warning::Cleanup OFF for {name}. The VM and disks may continue billing until manually deleted.",
+              flush=True)
+    diagnostic_key, rules = diagnostic_access(retain, diagnostic_key, diagnostic_source)
     label = "upcloud-" + secrets.token_hex(16)
     downloads = github("GET", f"repos/{REPO}/actions/runners/downloads")
     download = next(item for item in downloads if item["os"] == "linux" and item["architecture"] == "x64")
@@ -240,11 +355,12 @@ def provision(run, attempt):
             for kind in ("public", "utility")]}},
     }}
     # Never retry this non-idempotent request; cleanup recovers by its unique label.
-    server = upcloud("POST", "server", request)["server"]
+    server = create_server(request, name)
     print(f"Created server {server['uuid']} for {name}", flush=True)
     prepare_os(server["uuid"], name, ssh_key, lambda: bootstrap(
-        name, label, github("POST", f"repos/{REPO}/actions/runners/registration-token")["token"], download,
-    ))
+        name, label, github("POST", f"repos/{REPO}/actions/runners/registration-token")["token"],
+        download, diagnostic_key,
+    ), rules)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"label={label}\n")
     deadline = time.monotonic() + 25 * 60
@@ -268,8 +384,11 @@ def labeled(kind, name):
 
 
 def cleanup(name):
-    if not re.fullmatch(PREFIX + r"[1-9][0-9]*-[1-9][0-9]*", name):
+    match = ATTEMPT_NAME.fullmatch(name)
+    if not match:
         raise ValueError("Refusing to clean an invalid resource name")
+    if match[3]:
+        raise ValueError("Refusing automatic cleanup of explicitly retained resources")
     for server in labeled("server", name):
         if server["title"] != name:
             raise RuntimeError("Refusing to delete a server with a mismatched title")
@@ -334,9 +453,12 @@ def reaper():
     names.update(x["name"] for x in runners() if x["name"].startswith(PREFIX))
     failures = []
     for name in sorted(names):
-        match = re.fullmatch(PREFIX + r"([1-9][0-9]*)-([1-9][0-9]*)", name)
+        match = ATTEMPT_NAME.fullmatch(name)
         if not match:
             print(f"Skipping unrecognized resource {name}", file=sys.stderr)
+            continue
+        if match[3]:
+            print(f"Preserving {name}; billing may continue until manually deleted", flush=True)
             continue
         try:
             run = github("GET", f"repos/{REPO}/actions/runs/{match[1]}/attempts/{match[2]}")
@@ -353,7 +475,10 @@ def reaper():
 
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "provision":
-        provision(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
+        provision(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"],
+                  retain=os.environ.get("RETAIN_RESOURCES") == "true",
+                  diagnostic_key=os.environ.get("DIAGNOSTIC_SSH_KEY", ""),
+                  diagnostic_source=os.environ.get("DIAGNOSTIC_SOURCE", ""))
     elif len(sys.argv) == 2 and sys.argv[1] == "cleanup":
         cleanup(identity(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]))
     elif len(sys.argv) == 2 and sys.argv[1] == "reap":
